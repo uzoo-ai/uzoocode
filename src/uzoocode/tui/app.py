@@ -9,6 +9,7 @@ event stream, and the agent never touches Textual.
 
 from __future__ import annotations
 
+import asyncio
 import queue
 from collections.abc import Callable
 
@@ -17,6 +18,7 @@ from textual.containers import Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Footer, Header, Input, Label, OptionList, RichLog, Static
 from textual.widgets.option_list import Option
+from textual import work
 
 from uzoocode.agent.agent import Agent
 from uzoocode.agent.events import (
@@ -32,7 +34,7 @@ from uzoocode.agent.events import (
 )
 from uzoocode.ai.types import TextContent, Thinking, Usage
 
-_POLL_INTERVAL_S = 0.02
+_EMPTY_WAIT_S = 0.002
 _MAX_TOOL_ARGS = 200
 
 
@@ -126,8 +128,25 @@ class UzoocodeTUI(App):
                 self._render_history(log)
             else:
                 self._session_id = self._store.create_session(self._cwd)
-        self.set_interval(_POLL_INTERVAL_S, self._poll)
+        self._consume_events()
         self.query_one("#prompt", Input).focus()
+
+    @work(thread=False, group="render")
+    async def _consume_events(self) -> None:
+        """Render events one at a time, yielding to the loop between each so the
+        compositor repaints per chunk (smooth streaming, not 20ms batches)."""
+        while True:
+            if self._sink is None:
+                await asyncio.sleep(_EMPTY_WAIT_S)
+                continue
+            try:
+                event = self._sink.queue.get_nowait()
+            except queue.Empty:
+                await asyncio.sleep(_EMPTY_WAIT_S)
+                continue
+            self._emit(event)
+            # Let Textual flush a repaint for this event before the next one.
+            await asyncio.sleep(0)
 
     def _render_history(self, log: RichLog) -> None:
         """Render the resumed session's past messages as read-only history."""
@@ -221,16 +240,6 @@ class UzoocodeTUI(App):
         if tokens is not None:
             bits.append(f"[dim]{tokens} ток.[/]")
         status.update("   ".join(bits))
-
-    def _poll(self) -> None:
-        if self._sink is None:
-            return
-        while True:
-            try:
-                event = self._sink.queue.get_nowait()
-            except queue.Empty:
-                break
-            self._emit(event)
 
     # ------------------------------------------------------------- events ---
 
