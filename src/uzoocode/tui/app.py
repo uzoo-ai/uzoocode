@@ -19,9 +19,9 @@ from collections.abc import Callable
 
 from textual import work
 from textual.app import App, ComposeResult
-from textual.containers import ScrollableContainer, Vertical
+from textual.containers import Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Footer, Header, Input, Label, OptionList, Static
+from textual.widgets import Footer, Header, Input, Label, OptionList, RichLog, Static
 from textual.widgets.option_list import Option
 
 from uzoocode.agent.agent import Agent
@@ -77,7 +77,7 @@ class UzoocodeTUI(App):
 
     TITLE = "uzoocode"
     BINDINGS = [("ctrl+c", "quit", "Quit"), ("q", "quit", "Quit")]
-    CSS = "#body { height: 1fr; }"
+    CSS = "#transcript { height: 1fr; }"
 
     def __init__(
         self,
@@ -97,8 +97,8 @@ class UzoocodeTUI(App):
         self._agent: Agent | None = None
         self._sink: QueueSink | None = None
         self._busy = False
-        # Transcript is a list of committed markup lines plus two live buffers.
-        self._lines: list[str] = []
+        # Committed content lives in the RichLog (incremental appends); the live
+        # streaming block is a small Static re-rendered per frame (bounded cost).
         self._thinking = ""
         self._answer = ""
         self._dirty = False
@@ -108,8 +108,8 @@ class UzoocodeTUI(App):
     def compose(self) -> ComposeResult:
         yield Header()
         with Vertical():
-            with ScrollableContainer(id="body"):
-                yield Static(id="transcript", markup=True)
+            yield RichLog(id="transcript", highlight=True, markup=True, wrap=True)
+            yield Static(id="streaming", markup=True)
             yield Input(id="prompt", placeholder="> введите запрос (Ctrl+C для выхода)")
             yield Static(id="status", markup=True)
         yield Footer()
@@ -128,7 +128,7 @@ class UzoocodeTUI(App):
                 self._append_history()
         self._consume_events()
         self.set_interval(_RENDER_INTERVAL_S, self._render)
-        self._dirty = True
+        self._dirty = False
         self.query_one("#prompt", Input).focus()
 
     # ------------------------------------------------------- event plumbing --
@@ -153,32 +153,33 @@ class UzoocodeTUI(App):
     # -------------------------------------------------------------- render --
 
     def _append(self, markup: str) -> None:
-        self._lines.append(markup)
-        self._dirty = True
+        # Committed content: RichLog appends incrementally (cheap, no full re-render).
+        self.query_one("#transcript", RichLog).write(markup)
 
     def _commit_live(self) -> None:
-        """Commit the visible thinking/answer into transcript lines at boundaries."""
+        """Commit the visible thinking/answer into the transcript at boundaries."""
+        log = self.query_one("#transcript", RichLog)
         if self._thinking.strip():
-            self._append(f"[dim italic]··· {self._thinking}[/]")
+            log.write(f"[dim italic]··· {self._thinking}[/]")
         if self._answer.strip():
-            self._append(f"[white]{self._answer}[/]")
+            log.write(f"[white]{self._answer}[/]")
         self._thinking = ""
         self._answer = ""
-        self._dirty = True
+        self.query_one("#streaming", Static).update("")
+        self._dirty = False
 
     def _render(self) -> None:
+        # Only the live streaming block is re-rendered here (bounded to the
+        # current message); committed history lives in the RichLog. This keeps
+        # per-frame cost independent of accumulated transcript length.
         if not self._dirty:
             return
-        parts = list(self._lines)
-        live = []
+        parts = []
         if self._thinking:
-            live.append(f"[dim italic]{self._thinking}[/]")
+            parts.append(f"[dim italic]{self._thinking}[/]")
         if self._answer:
-            live.append(f"[white]{self._answer}[/]")
-        if live:
-            parts.append("\n\n".join(live))
-        self.query_one("#transcript", Static).update("\n".join(parts))
-        self.query_one("#body", ScrollableContainer).scroll_end(animate=False)
+            parts.append(f"[white]{self._answer}[/]")
+        self.query_one("#streaming", Static).update("\n\n".join(parts))
         self._dirty = False
 
     def _status(self, model: str | None = None, tokens: int | None = None) -> None:
@@ -251,10 +252,11 @@ class UzoocodeTUI(App):
         self._dirty = True
 
     def _clear_transcript(self) -> None:
-        self._lines = []
+        self.query_one("#transcript", RichLog).clear()
         self._thinking = ""
         self._answer = ""
-        self._dirty = True
+        self.query_one("#streaming", Static).update("")
+        self._dirty = False
 
     # ------------------------------------------------------------- events ---
 
