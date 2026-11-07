@@ -1,0 +1,129 @@
+"""The agent loop — threads, no asyncio.
+
+One turn: stream a model response -> execute any tool calls in parallel ->
+append results -> repeat until the model answers without tool calls. Events are
+pushed to a thread-safe :class:`Sink`; provider and transport stay out of here
+(the loop only calls ``models.stream`` / a bound StreamFn).
+"""
+
+from __future__ import annotations
+
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from uzoocode.ai.models import Models
+from uzoocode.ai.types import Message, StreamChunk, ToolCall, Usage
+from uzoocode.agent.events import (
+    AgentEnd,
+    AgentStart,
+    MessageDelta,
+    MessageEnd,
+    MessageStart,
+    Sink,
+    ToolExecutionEnd,
+    ToolExecutionStart,
+    TurnEnd,
+    TurnStart,
+    UsageReport,
+)
+from uzoocode.tools.base import ToolRegistry, ToolResult
+
+DEFAULT_TURN_LIMIT = 25
+DEFAULT_MAX_CONCURRENCY = 8
+
+
+def _exec_tool_call(call: ToolCall, registry: ToolRegistry, sink: Sink) -> Message:
+    """Run one tool call in a worker thread and emit its lifecycle events."""
+    sink.emit(ToolExecutionStart(call.id, call.name, call.arguments))
+    started = time.perf_counter()
+
+    if isinstance(call.arguments, str):
+        result = ToolResult(f"unparseable JSON arguments: {call.arguments!r}", is_error=True)
+    else:
+        tool = registry.get(call.name)
+        if tool is None:
+            result = ToolResult(f"unknown tool: {call.name}", is_error=True)
+        else:
+            try:
+                result = tool.execute(call.arguments)
+            except Exception as exc:  # tool impl errors surface as results, not crashes
+                result = ToolResult(f"{type(exc).__name__}: {exc}", is_error=True)
+
+    sink.emit(
+        ToolExecutionEnd(
+            call.id, call.name, result.content, result.is_error,
+            duration_s=time.perf_counter() - started,
+        )
+    )
+    return Message.tool_result(call.id, call.name, result.content, result.is_error)
+
+
+def run_agent_loop(
+    models: Models,
+    *,
+    system_prompt: str,
+    user_input: str,
+    registry: ToolRegistry,
+    sink: Sink,
+    turn_limit: int = DEFAULT_TURN_LIMIT,
+    max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
+) -> tuple[list[Message], Usage]:
+    """Run the loop to completion. Returns the full transcript and total usage.
+
+    Blocks the calling thread. For the TUI, run this in a worker thread feeding
+    a :class:`QueueSink` consumed by the UI thread.
+    """
+
+    transcript: list[Message] = [
+        Message.system(system_prompt),
+        Message.user(user_input),
+    ]
+    total_usage = Usage()
+    tool_defs = registry.definitions()
+
+    sink.emit(AgentStart(model=models.default_model, turn_limit=turn_limit))
+    turn = 0
+    finish_reason = "stop"
+
+    while turn < turn_limit:
+        turn += 1
+        sink.emit(TurnStart(turn))
+
+        # --- one model response ---
+        assistant_text = ""
+        calls: list[ToolCall] = []
+        sink.emit(MessageStart())
+        for chunk in models.stream(transcript, tools=tool_defs):
+            if chunk.text:
+                sink.emit(MessageDelta(chunk.text))
+                assistant_text += chunk.text
+            calls.extend(chunk.tool_calls)
+            if chunk.finish_reason:
+                finish_reason = chunk.finish_reason
+            if chunk.usage:
+                total_usage.prompt_tokens += chunk.usage.prompt_tokens
+                total_usage.completion_tokens += chunk.usage.completion_tokens
+                sink.emit(UsageReport(total_usage))
+        sink.emit(MessageEnd())
+
+        if calls and assistant_text:
+            # Model emitted both text and tool calls — keep them with the calls.
+            transcript.append(Message.assistant(calls, assistant_text))
+        elif calls:
+            transcript.append(Message.assistant(calls))
+        else:
+            transcript.append(Message.assistant_text(assistant_text))
+            break
+
+        # --- execute tool calls in parallel ---
+        with ThreadPoolExecutor(max_workers=max_concurrency) as executor:
+            results = list(
+                executor.map(lambda c: _exec_tool_call(c, registry, sink), calls)
+            )
+        transcript.extend(results)
+        sink.emit(TurnEnd())
+
+    sink.emit(
+        AgentEnd(finish_reason=finish_reason, turns=turn, total_usage=total_usage)
+    )
+    return transcript, total_usage

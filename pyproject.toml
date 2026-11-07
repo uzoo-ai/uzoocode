@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "uzoocode"
+version = "0.1.0"
+description = "Terminal coding agent (pi-inspired) on threads + Textual"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28.1",
+    "pyyaml>=6.0.3",
+    "textual>=8.2.8",
+]
+
+[project.scripts]
+uzoocode = "uzoocode.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/uzoocode"]
+
+[tool.uv]
+package = true

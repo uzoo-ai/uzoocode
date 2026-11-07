@@ -1,0 +1,67 @@
+"""Agent facade: binds a model + toolset to the loop and runs turns.
+
+Exposes a blocking ``run`` (print mode, tests) and a thread-backed ``run_in_background``
+that drives the loop off the caller's thread and delivers events to a :class:`Sink`
+(used by the TUI, whose event loop lives on the main thread). No asyncio here.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+
+from uzoocode.ai.models import Models
+from uzoocode.ai.types import Message, Usage
+from uzoocode.agent import loop as _loop
+from uzoocode.agent.events import Sink
+from uzoocode.tools.base import ToolRegistry
+
+
+class Agent:
+    def __init__(
+        self,
+        models: Models,
+        registry: ToolRegistry,
+        *,
+        system_prompt: str = "",
+        turn_limit: int = _loop.DEFAULT_TURN_LIMIT,
+        max_concurrency: int = _loop.DEFAULT_MAX_CONCURRENCY,
+    ) -> None:
+        self.models = models
+        self.registry = registry
+        self.system_prompt = system_prompt
+        self.turn_limit = turn_limit
+        self.max_concurrency = max_concurrency
+
+    def run(self, user_input: str, sink: Sink) -> tuple[list[Message], Usage]:
+        """Run to completion on the calling thread; returns (transcript, usage)."""
+        return _loop.run_agent_loop(
+            self.models,
+            system_prompt=self.system_prompt,
+            user_input=user_input,
+            registry=self.registry,
+            sink=sink,
+            turn_limit=self.turn_limit,
+            max_concurrency=self.max_concurrency,
+        )
+
+    def run_in_background(
+        self, user_input: str, sink: Sink, on_done: Callable[[tuple[list[Message], Usage]], None]
+    ) -> threading.Thread:
+        """Drive the loop on a daemon thread; ``on_done`` runs on that thread at exit."""
+        thread = threading.Thread(
+            target=self._bg_target, args=(user_input, sink, on_done), daemon=True
+        )
+        thread.start()
+        return thread
+
+    def _bg_target(self, user_input, sink, on_done) -> None:
+        try:
+            result = self.run(user_input, sink)
+            on_done(result)
+        except Exception:
+            # Surface fatal errors as an AgentEnd(error); consumer decides how to show.
+            from uzoocode.agent.events import AgentEnd
+
+            sink.emit(AgentEnd(finish_reason="error", turns=0, total_usage=Usage()))
+            on_done(([], Usage()))

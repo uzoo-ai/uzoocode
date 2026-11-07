@@ -1,0 +1,165 @@
+"""OpenAI-compatible chat-completions adapter for vLLM.
+
+Targets vLLM's OpenAI-compatible ``/v1/chat/completions`` endpoint: standard
+SSE streaming (``data: {...}`` / ``data: [DONE]``) and standard tool-call
+streaming. Per the project decisions:
+
+- Bearer auth (``Authorization: Bearer <key>``); ``extra_headers`` for custom
+  headers if a gateway needs them.
+- No ``message``-style fallback — vLLM streams ``delta`` chunks only.
+- Tool-call ``arguments`` are buffered per ``index`` and parsed once at
+  ``finish_reason``; an unparseable payload is passed through as the raw
+  string (lossless, matching the OpenAI SDK) rather than silently dropped.
+- Token accounting comes solely from the endpoint's ``usage`` field; we request
+  it with ``stream_options.include_usage`` so the final chunk carries it.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Iterator
+
+import httpx
+
+from uzoocode.ai.provider import to_api_messages
+from uzoocode.ai.types import Message, StreamChunk, ToolCall, Usage
+
+
+class OpenAICompatProvider:
+    """A provider for any OpenAI-compatible ``/chat/completions`` endpoint.
+
+    ``base_url`` should include the API root, e.g. ``http://localhost:8000/v1``
+    for a default vLLM server.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str | None = None,
+        default_model: str,
+        context_window: int = 128_000,
+        timeout: float = 600.0,
+        extra_headers: dict[str, str] | None = None,
+        extra_body: dict[str, Any] | None = None,
+    ) -> None:
+        self.name = base_url
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.default_model = default_model
+        self.context_window = context_window
+        self.timeout = timeout
+        self.extra_headers = extra_headers or {}
+        self.extra_body = extra_body or {}
+
+    # ------------------------------------------------------------------ wire --
+
+    def stream(
+        self,
+        messages: list[Message],
+        *,
+        model: str = "",
+        tools: list[dict] | None = None,
+    ) -> Iterator[StreamChunk]:
+        model = model or self.default_model
+        headers = {"Content-Type": "application/json", **self.extra_headers}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": to_api_messages(messages),
+            "stream": True,
+            # Guarantees the endpoint reports usage on the terminal chunk.
+            "stream_options": {"include_usage": True},
+            **self.extra_body,
+        }
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+
+        try:
+            with httpx.Client(timeout=self.timeout, follow_redirects=True) as client:
+                with client.stream(
+                    "POST", f"{self.base_url}/chat/completions", headers=headers, json=body
+                ) as resp:
+                    resp.raise_for_status()
+                    yield from self._read_sse(resp.iter_lines())
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"provider request failed: {exc}") from exc
+
+    def _read_sse(self, lines: Iterator[str]) -> Iterator[StreamChunk]:
+        """Parse standard SSE framing; buffer tool args per index."""
+
+        args_by_index: dict[int, dict[str, Any]] = {}
+
+        def flush_calls() -> list[ToolCall]:
+            calls = [
+                ToolCall(
+                    id=entry.get("id", ""),
+                    name=entry.get("name", ""),
+                    arguments=_parse_args(entry.get("arguments", "")),
+                )
+                for entry in args_by_index.values()
+            ]
+            args_by_index.clear()
+            return calls
+
+        for line in lines:
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            try:
+                data = json.loads(payload)
+            except json.JSONDecodeError:
+                # Non-standard SSE framing; tolerate a blank/spurious line.
+                continue
+
+            chunk = StreamChunk()
+
+            usage = data.get("usage")
+            if usage:
+                chunk.usage = Usage(
+                    prompt_tokens=usage.get("prompt_tokens", 0),
+                    completion_tokens=usage.get("completion_tokens", 0),
+                )
+
+            for choice in data.get("choices") or []:
+                delta = choice.get("delta") or {}
+                if delta.get("content"):
+                    chunk.text += delta["content"]
+                for tc in delta.get("tool_calls") or []:
+                    idx = tc.get("index", 0)
+                    entry = args_by_index.setdefault(idx, {})
+                    if tc.get("id"):
+                        entry["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        entry["name"] = fn["name"]
+                    args_text = fn.get("arguments")
+                    if args_text:
+                        entry["arguments"] = entry.get("arguments", "") + args_text
+                if choice.get("finish_reason"):
+                    chunk.finish_reason = choice["finish_reason"]
+                    chunk.tool_calls = flush_calls()
+
+            yield chunk
+
+
+def _parse_args(raw: str) -> "dict[str, Any] | str":
+    """Parse a complete tool-call argument payload; pass raw through on failure.
+
+    Uses a trailing-whitespace trim only — a truly malformed payload is kept
+    verbatim so the caller can surface it rather than lose it (OpenAI-SDK style).
+    """
+    raw = raw.strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else raw
+    except json.JSONDecodeError:
+        return raw

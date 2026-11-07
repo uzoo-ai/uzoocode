@@ -1,0 +1,63 @@
+"""Edit tool — surgical string replacement in an existing file."""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+from uzoocode.tools.base import Tool, ToolResult
+
+
+class EditTool(Tool):
+    name = "edit"
+    description = (
+        "Replace an exact substring in a file. The old_string must appear exactly once "
+        "(unless replace_all is set). Returns a diff of the change."
+    )
+    parameters: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "File to edit"},
+            "old": {"type": "string", "description": "Exact text to find and replace"},
+            "new": {"type": "string", "description": "Replacement text"},
+            "replace_all": {
+                "type": "boolean",
+                "description": "Replace every occurrence instead of requiring uniqueness",
+            },
+        },
+        "required": ["path", "old", "new"],
+    }
+
+    def __init__(self, cwd: str) -> None:
+        self.cwd = cwd
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        path = args.get("path", "")
+        old = args.get("old", "")
+        new = args.get("new", "")
+        replace_all = bool(args.get("replace_all", False))
+        full = os.path.join(self.cwd, path)
+
+        if not old:
+            return ToolResult("old (text to find) must not be empty", is_error=True)
+        try:
+            with open(full, "r", encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError as exc:
+            return ToolResult(f"cannot read {full!r}: {exc}", is_error=True)
+
+        count = text.count(old)
+        if not replace_all and count != 1:
+            return ToolResult(
+                f"expected old text to appear exactly once, found {count} occurrences",
+                is_error=True,
+            )
+        new_text = text.replace(old, new) if replace_all else text.replace(old, new, 1)
+
+        try:
+            with open(full, "w", encoding="utf-8") as fh:
+                fh.write(new_text)
+        except OSError as exc:
+            return ToolResult(f"cannot write {full!r}: {exc}", is_error=True)
+
+        return ToolResult(f"replaced {count if replace_all else 1} occurrence(s) in {full}")

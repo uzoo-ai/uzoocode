@@ -1,0 +1,55 @@
+"""Print mode — run one prompt to completion, streaming events to the terminal.
+
+Used for headless verification and scripting; the TUI shares the exact same
+agent/sink machinery and swaps in a richer renderer.
+"""
+
+from __future__ import annotations
+
+import sys
+import time
+
+from uzoocode.agent.agent import Agent
+from uzoocode.agent.events import (
+    AgentEnd,
+    AgentStart,
+    MessageDelta,
+    Sink,
+    ToolExecutionEnd,
+    ToolExecutionStart,
+)
+
+
+class PrintSink(Sink):
+    def __init__(self, out=None) -> None:
+        self.out = out or sys.stdout
+        self._in_assistant = False
+
+    def emit(self, event) -> None:
+        if isinstance(event, AgentStart):
+            print(f"\n── model: {event.model or '(default)'} ──", file=self.out, flush=True)
+        elif isinstance(event, MessageDelta):
+            if not self._in_assistant:
+                print("\n", file=self.out, end="", flush=True)
+                self._in_assistant = True
+            print(event.text, file=self.out, end="", flush=True)
+        elif isinstance(event, ToolExecutionStart):
+            self._in_assistant = False
+            print(f"\n\n⚙ {event.name} {event.arguments!r}", file=self.out, flush=True)
+        elif isinstance(event, ToolExecutionEnd):
+            status = "ok" if not event.is_error else "error"
+            print(f"\n  └─ [{status}] ({event.duration_s:.2f}s)", file=self.out, flush=True)
+        elif isinstance(event, AgentEnd):
+            print(
+                f"\n\n── done ({event.finish_reason}, {event.turns} turn(s), "
+                f"{event.total_usage.total_tokens} tokens) ──",
+                file=self.out,
+                flush=True,
+            )
+
+
+def run_print(agent: Agent, user_input: str) -> None:
+    started = time.perf_counter()
+    sink = PrintSink()
+    agent.run(user_input, sink)
+    print(f"elapsed {time.perf_counter() - started:.2f}s", file=sys.stderr)
