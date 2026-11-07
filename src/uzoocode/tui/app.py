@@ -19,7 +19,7 @@ from collections.abc import Callable
 
 from textual import work
 from textual.app import App, ComposeResult
-from textual.containers import Vertical
+from textual.containers import ScrollableContainer, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Footer, Header, Input, Label, OptionList, RichLog, Static
 from textual.widgets.option_list import Option
@@ -77,7 +77,7 @@ class UzoocodeTUI(App):
 
     TITLE = "uzoocode"
     BINDINGS = [("ctrl+c", "quit", "Quit"), ("q", "quit", "Quit")]
-    CSS = "#transcript { height: 1fr; }"
+    CSS = "#body { height: 1fr; }"
 
     def __init__(
         self,
@@ -97,9 +97,10 @@ class UzoocodeTUI(App):
         self._agent: Agent | None = None
         self._sink: QueueSink | None = None
         self._busy = False
-        # Supported model: committed lines go to the RichLog (incremental appends);
-        # the live streaming block is a Static updated per frame — bounded to the
-        # current message, independent of transcript length.
+        # One merged transcript (committed + live) rendered as a single Static in a
+        # ScrollableContainer. Streaming is always contiguous with history — no
+        # separate live region that could detach to the bottom on long sessions.
+        self._lines: list[str] = []
         self._thinking = ""
         self._answer = ""
         self._dirty = False
@@ -109,8 +110,8 @@ class UzoocodeTUI(App):
     def compose(self) -> ComposeResult:
         yield Header()
         with Vertical():
-            yield RichLog(id="transcript", highlight=True, markup=True, wrap=True)
-            yield Static(id="streaming", markup=True)
+            with ScrollableContainer(id="body"):
+                yield Static(id="transcript", markup=True)
             yield Input(id="prompt", placeholder="> введите запрос (Ctrl+C для выхода)")
             yield Static(id="status", markup=True)
         yield Footer()
@@ -153,36 +154,34 @@ class UzoocodeTUI(App):
 
     # -------------------------------------------------------------- render --
 
-    def _log(self) -> RichLog:
-        return self.query_one("#transcript", RichLog)
-
     def _append(self, markup: str) -> None:
-        # Committed: RichLog appends incrementally (cheap, no full re-render).
-        self._log().write(markup)
+        self._lines.append(markup)
+        self._dirty = True
 
     def _render(self) -> None:
-        # Live streaming Static only — bounded to current message. Committed
-        # history lives in the RichLog; per-frame cost is O(current), not O(total).
         if not self._dirty:
             return
         self._dirty = False
-        parts = []
+        parts = list(self._lines)
+        live = []
         if self._thinking:
-            parts.append(f"[dim italic]{self._thinking}[/]")
+            live.append(f"[dim italic]{self._thinking}[/]")
         if self._answer:
-            parts.append(f"[white]{self._answer}[/]")
-        self.query_one("#streaming", Static).update("\n\n".join(parts))
+            live.append(f"[white]{self._answer}[/]")
+        if live:
+            parts.append("\n\n".join(live))
+        self.query_one("#transcript", Static).update("\n".join(parts))
+        self.query_one("#body", ScrollableContainer).scroll_end(animate=False)
 
     def _commit_live(self) -> None:
-        """Flush the live thinking/answer into committed RichLog lines at boundaries."""
+        """Flush the live thinking/answer into the transcript at boundaries."""
         if self._thinking.strip():
-            self._log().write(f"[dim italic]··· {self._thinking}[/]")
+            self._lines.append(f"[dim italic]··· {self._thinking}[/]")
         if self._answer.strip():
-            self._log().write(f"[white]{self._answer}[/]")
+            self._lines.append(f"[white]{self._answer}[/]")
         self._thinking = ""
         self._answer = ""
-        self.query_one("#streaming", Static).update("")
-        self._dirty = False
+        self._dirty = True
 
     def _status(self, model: str | None = None, tokens: int | None = None) -> None:
         bits = []
@@ -254,10 +253,10 @@ class UzoocodeTUI(App):
         self._dirty = True
 
     def _clear_transcript(self) -> None:
-        self._log().clear()
+        self._lines = []
         self._thinking = ""
         self._answer = ""
-        self.query_one("#streaming", Static).update("")
+        self.query_one("#transcript", Static).update("")
         self._dirty = False
 
     # ------------------------------------------------------------- events ---
