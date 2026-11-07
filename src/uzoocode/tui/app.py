@@ -39,7 +39,6 @@ from uzoocode.agent.events import (
 from uzoocode.ai.types import TextContent, Thinking, Usage
 
 _EMPTY_WAIT_S = 0.002
-_RENDER_INTERVAL_S = 0.016  # ~60fps coalesced repaint; tracks model speed
 _MAX_TOOL_ARGS = 200
 
 
@@ -129,7 +128,6 @@ class UzoocodeTUI(App):
                 self._cum_usage = resumed.usage
                 self._append_history()
         self._consume_events()
-        self.set_interval(_RENDER_INTERVAL_S, self._render)
         self._dirty = False
         self.query_one("#prompt", Input).focus()
 
@@ -140,7 +138,9 @@ class UzoocodeTUI(App):
 
     @work(thread=False, group="render")
     async def _consume_events(self) -> None:
-        """Drain the agent-thread queue into UI state (throttled repaint)."""
+        """Drain the agent-thread queue; render per arrived event so each chunk
+        is flushed immediately (Textual repaints only the changed screen region).
+        This is the differential-fix: per-chunk output, not 16ms batches."""
         while True:
             if self._sink is None:
                 await asyncio.sleep(_EMPTY_WAIT_S)
@@ -151,6 +151,9 @@ class UzoocodeTUI(App):
                 await asyncio.sleep(_EMPTY_WAIT_S)
                 continue
             self._on_event(event)
+            self._render()
+            # Let Textual flush the repaint for this chunk before the next.
+            await asyncio.sleep(0)
 
     # -------------------------------------------------------------- render --
 
