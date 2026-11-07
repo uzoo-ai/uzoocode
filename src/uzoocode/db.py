@@ -22,7 +22,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from uzoocode.ai.types import Message, TextContent, ToolCall, Usage
+from uzoocode.ai.types import Message, TextContent, Thinking, ToolCall, Usage
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions(
@@ -150,15 +150,21 @@ class SessionStore:
     # -------------------------------------------------------------- entries --
 
     def append_messages(self, session_id: str, messages: list[Message]) -> None:
-        """Append messages as new entries in order (tree-ready: parent_id set)."""
+        """Append messages as new entries, continuing seq numbering (no collisions)."""
         with self._connect() as conn:
             row = conn.execute("SELECT title FROM sessions WHERE id=?", (session_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"unknown session: {session_id}")
+            max_seq = conn.execute(
+                "SELECT COALESCE(MAX(seq), -1) AS m FROM entries WHERE session_id=?",
+                (session_id,),
+            ).fetchone()["m"]
             now = int(time.time())
-            if row is not None and not row["title"]:
+            if not row["title"]:
                 title = _first_user_text(messages)
                 if title:
                     conn.execute("UPDATE sessions SET title=? WHERE id=?", (title, session_id))
-            for i, m in enumerate(messages):
+            for offset, m in enumerate(messages):
                 conn.execute(
                     "INSERT INTO entries(id, session_id, parent_id, seq, role, payload_json, created_at) "
                     "VALUES (?,?,?,?,?,?,?)",
@@ -166,7 +172,7 @@ class SessionStore:
                         str(uuid.uuid4()),
                         session_id,
                         None,
-                        i,
+                        max_seq + 1 + offset,
                         m.role,
                         serialize_message(m),
                         now,
@@ -191,6 +197,8 @@ def serialize_message(m: Message) -> str:
         for c in m.content:
             if isinstance(c, TextContent):
                 content.append({"type": "text", "text": c.text})
+            elif isinstance(c, Thinking):
+                content.append({"type": "thinking", "text": c.text})
             elif isinstance(c, ToolCall):
                 content.append(
                     {"type": "tool_call", "id": c.id, "name": c.name, "arguments": c.arguments}
@@ -210,6 +218,8 @@ def deserialize_message(payload: str) -> Message:
         for it in content:
             if it["type"] == "text":
                 items.append(TextContent(it["text"]))
+            elif it["type"] == "thinking":
+                items.append(Thinking(it["text"]))
             elif it["type"] == "tool_call":
                 items.append(ToolCall(it["id"], it["name"], it["arguments"]))
         content = items

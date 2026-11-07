@@ -30,7 +30,7 @@ from uzoocode.agent.events import (
     TurnStart,
     UsageReport,
 )
-from uzoocode.ai.types import TextContent, Usage
+from uzoocode.ai.types import TextContent, Thinking, Usage
 
 _POLL_INTERVAL_S = 0.02
 _MAX_TOOL_ARGS = 200
@@ -137,13 +137,19 @@ class UzoocodeTUI(App):
         for m in self._base_messages:
             if m.role == "system":
                 continue
+            if m.role == "assistant":
+                for block in m.content:
+                    if isinstance(block, Thinking):
+                        if block.text.strip():
+                            log.write(f"[dim italic]··· {block.text}[/]")
+                    elif isinstance(block, TextContent) and block.text.strip():
+                        log.write(f"[white]{block.text}[/]")
+                continue
             text = _message_text(m).strip()
             if not text:
                 continue
             if m.role == "user":
                 log.write(f"[bold blue]> {text}[/]")
-            elif m.role == "assistant":
-                log.write(f"[white]{text}[/]")
             elif m.role == "tool":
                 log.write(f"[dim]⚙ {m.name} …[/]")
 

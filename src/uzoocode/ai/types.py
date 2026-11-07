@@ -19,6 +19,13 @@ class TextContent:
 
 
 @dataclass
+class Thinking:
+    """Chain-of-thought / reasoning block stored on an assistant message."""
+
+    text: str
+
+
+@dataclass
 class ToolCall:
     """A single tool invocation requested by the model.
 
@@ -33,7 +40,7 @@ class ToolCall:
     arguments: "dict[str, Any] | str"
 
 
-ToolContent = TextContent | ToolCall
+ToolContent = TextContent | Thinking | ToolCall
 
 
 # --- messages ----------------------------------------------------------------
@@ -58,8 +65,10 @@ class Message:
         return Message(role="assistant", content=[TextContent(text)])
 
     @staticmethod
-    def assistant(calls: list[ToolCall], text: str = "") -> "Message":
+    def assistant(calls: list[ToolCall], text: str = "", thinking: str = "") -> "Message":
         content: list[ToolContent] = []
+        if thinking:
+            content.append(Thinking(thinking))
         if text:
             content.append(TextContent(text))
         content.extend(calls)

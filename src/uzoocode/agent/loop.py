@@ -104,12 +104,14 @@ def run_agent_loop(
 
         # --- one model response ---
         assistant_text = ""
+        thinking = ""
         calls: list[ToolCall] = []
         turn_usage: Usage | None = None
         sink.emit(MessageStart())
         for chunk in models.stream(transcript, tools=tool_defs):
             if chunk.reasoning:
                 sink.emit(MessageReasoning(chunk.reasoning))
+                thinking += chunk.reasoning
             if chunk.text:
                 sink.emit(MessageDelta(chunk.text))
                 assistant_text += chunk.text
@@ -127,13 +129,11 @@ def run_agent_loop(
             total_usage.completion_tokens += turn_usage.completion_tokens
             sink.emit(UsageReport(total_usage))
 
-        if calls and assistant_text:
-            # Model emitted both text and tool calls — keep them with the calls.
-            transcript.append(Message.assistant(calls, assistant_text))
-        elif calls:
-            transcript.append(Message.assistant(calls))
-        else:
-            transcript.append(Message.assistant_text(assistant_text))
+        # Persist thinking alongside text/tool-calls; the provider ignores Thinking
+        # blocks (stored so session history still shows the chain-of-thought).
+        transcript.append(Message.assistant(calls, text=assistant_text, thinking=thinking))
+
+        if not calls:
             break
 
         # --- execute tool calls in parallel ---
