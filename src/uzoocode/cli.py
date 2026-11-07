@@ -29,7 +29,8 @@ def build_agent(cfg: Config) -> Agent:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="uzoocode", description="Terminal coding agent")
-    parser.add_argument("prompt", nargs="?", help="Run one prompt in print mode (M1)")
+    parser.add_argument("prompt", nargs="?", help="Run one prompt in print mode")
+    parser.add_argument("-i", "--interactive", action="store_true", help="Launch the TUI")
     parser.add_argument("-c", "--config", help="Path to config.yml")
     parser.add_argument("--cwd", help="Working directory for tools")
     parser.add_argument("-m", "--model", help="Override model")
@@ -45,13 +46,21 @@ def main(argv: list[str] | None = None) -> int:
         print("error: no base_url configured (set UZOOCODE_BASE_URL or config.yml)", file=sys.stderr)
         return 2
 
-    agent = build_agent(cfg)
+    agent_factory = lambda: build_agent(cfg)
+
+    # Default to the TUI when interactive terminal and no one-shot prompt given.
+    if args.interactive or (not args.prompt and sys.stdin.isatty()):
+        from uzoocode.tui import run_tui
+
+        run_tui(agent_factory)
+        return 0
+
     prompt = args.prompt or (sys.stdin.read() if not sys.stdin.isatty() else "")
     if not prompt:
-        print("usage: uzoocode <prompt>", file=sys.stderr)
+        print("usage: uzoocode <prompt> | uzoocode -i", file=sys.stderr)
         return 2
 
-    run_print(agent, prompt)
+    run_print(agent_factory(), prompt)
     return 0
 
 
