@@ -23,6 +23,7 @@ from uzoocode.agent.events import (
     AgentEnd,
     AgentStart,
     MessageDelta,
+    MessageReasoning,
     QueueSink,
     ToolExecutionEnd,
     ToolExecutionStart,
@@ -97,6 +98,7 @@ class UzoocodeTUI(App):
         self._sink: QueueSink | None = None
         self._busy = False
         self._assistant_buffer = ""
+        self._thinking_buffer = ""
 
     # ------------------------------------------------------------ widgets ----
 
@@ -160,9 +162,12 @@ class UzoocodeTUI(App):
             log.write(f"[bold cyan]── модель: {event.model or '(default)'} ──[/]")
         elif isinstance(event, TurnStart):
             log.write(f"[dim]── оборот {event.turn} ──[/]")
+        elif isinstance(event, MessageReasoning):
+            self._thinking_buffer += event.text
+            self._render_stream(stream)
         elif isinstance(event, MessageDelta):
             self._assistant_buffer += event.text
-            stream.update(f"[white]{self._assistant_buffer}[/]")
+            self._render_stream(stream)
         elif isinstance(event, ToolExecutionStart):
             self._flush_stream(stream, log)
             desc = repr(event.arguments)
@@ -185,7 +190,18 @@ class UzoocodeTUI(App):
                 )
             self._busy = False
 
+    def _render_stream(self, stream: Static) -> None:
+        parts = []
+        if self._thinking_buffer:
+            parts.append(f"[dim italic]{self._thinking_buffer}[/]")
+        if self._assistant_buffer:
+            parts.append(f"[white]{self._assistant_buffer}[/]")
+        stream.update("\n\n".join(parts))
+
     def _flush_stream(self, stream: Static, log: RichLog) -> None:
+        if self._thinking_buffer:
+            log.write(f"[dim italic]··· {self._thinking_buffer}[/]")
+            self._thinking_buffer = ""
         if self._assistant_buffer:
             log.write(f"[white]{self._assistant_buffer}[/]")
             self._assistant_buffer = ""
@@ -231,6 +247,7 @@ class UzoocodeTUI(App):
 
         self._busy = True
         self._assistant_buffer = ""
+        self._thinking_buffer = ""
         self.query_one("#streaming", Static).update("")
         self.query_one("#transcript", RichLog).write(f"[bold blue]> {prompt}[/]")
         self._agent.run_in_background(

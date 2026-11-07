@@ -18,6 +18,7 @@ from uzoocode.agent.events import (
     AgentStart,
     MessageDelta,
     MessageEnd,
+    MessageReasoning,
     MessageStart,
     Sink,
     ToolExecutionEnd,
@@ -107,6 +108,8 @@ def run_agent_loop(
         turn_usage: Usage | None = None
         sink.emit(MessageStart())
         for chunk in models.stream(transcript, tools=tool_defs):
+            if chunk.reasoning:
+                sink.emit(MessageReasoning(chunk.reasoning))
             if chunk.text:
                 sink.emit(MessageDelta(chunk.text))
                 assistant_text += chunk.text

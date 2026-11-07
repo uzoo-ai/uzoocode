@@ -14,6 +14,7 @@ from uzoocode.agent.events import (
     AgentEnd,
     AgentStart,
     MessageDelta,
+    MessageReasoning,
     Sink,
     ToolExecutionEnd,
     ToolExecutionStart,
@@ -28,6 +29,11 @@ class PrintSink(Sink):
     def emit(self, event) -> None:
         if isinstance(event, AgentStart):
             print(f"\n── model: {event.model or '(default)'} ──", file=self.out, flush=True)
+        elif isinstance(event, MessageReasoning):
+            if not self._in_assistant:
+                print("\n[", file=self.out, end="", flush=True)
+                self._in_assistant = True
+            print(f"\033[2;3m{event.text}\033[0m", file=self.out, end="", flush=True)
         elif isinstance(event, MessageDelta):
             if not self._in_assistant:
                 print("\n", file=self.out, end="", flush=True)

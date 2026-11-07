@@ -38,6 +38,13 @@ class MessageDelta:
 
 
 @dataclass
+class MessageReasoning:
+    """Streamed chain-of-thought / thinking text (rendered dim italic in the TUI)."""
+
+    text: str = ""
+
+
+@dataclass
 class MessageEnd:
     pass
 
@@ -80,6 +87,7 @@ AgentEvent = (
     | TurnStart
     | MessageStart
     | MessageDelta
+    | MessageReasoning
     | MessageEnd
     | ToolExecutionStart
     | ToolExecutionEnd

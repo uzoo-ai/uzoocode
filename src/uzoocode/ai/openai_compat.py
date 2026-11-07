@@ -164,6 +164,11 @@ class OpenAICompatProvider:
                 delta = choice.get("delta") or {}
                 if delta.get("content"):
                     chunk.text += delta["content"]
+                # Streamed chain-of-thought: qwen/others use `reasoning`,
+                # some OpenAI-compatible endpoints use `reasoning_content`.
+                reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+                if reasoning:
+                    chunk.reasoning += reasoning
                 for tc in delta.get("tool_calls") or []:
                     idx = tc.get("index", 0)
                     entry = args_by_index.setdefault(idx, {})
