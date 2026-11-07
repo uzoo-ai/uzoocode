@@ -14,7 +14,9 @@ from collections.abc import Callable
 
 from textual.app import App, ComposeResult
 from textual.containers import Vertical
-from textual.widgets import Footer, Header, Input, RichLog, Static
+from textual.screen import ModalScreen
+from textual.widgets import Footer, Header, Input, Label, OptionList, RichLog, Static
+from textual.widgets.option_list import Option
 
 from uzoocode.agent.agent import Agent
 from uzoocode.agent.events import (
@@ -31,6 +33,35 @@ from uzoocode.ai.types import TextContent, Usage
 
 _POLL_INTERVAL_S = 0.02
 _MAX_TOOL_ARGS = 200
+
+
+class ResumeScreen(ModalScreen[str]):
+    """Pick a session to resume from the store's list."""
+
+    BINDINGS = [("escape", "pop_screen", "Назад")]
+
+    def __init__(self, sessions) -> None:
+        super().__init__()
+        self._sessions = sessions
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label("Выберите сессию:", id="pick-title")
+            yield OptionList(id="sessions")
+
+    def on_mount(self) -> None:
+        ol = self.query_one("#sessions", OptionList)
+        for s in self._sessions:
+            title = s.title or "Без названия"
+            ol.add_option(Option(f"{title}  ·  {s.cwd}  ·  {s.message_count} смс", s.id))
+        if self._sessions:
+            ol.focus()
+
+    def on_option_list_option_selected(self, event) -> None:
+        self.dismiss(event.option.id)
+
+    def action_pop_screen(self) -> None:
+        self.app.pop_screen()
 
 
 def _message_text(m) -> str:
@@ -192,7 +223,10 @@ class UzoocodeTUI(App):
         # Slash command: /resume [<session-id>]
         if prompt.startswith("/resume"):
             rest = prompt[len("/resume"):].strip()
-            self._do_resume(rest or None)
+            if rest:
+                self._do_resume(rest)
+            else:
+                self._open_resume_picker()
             return
 
         self._busy = True
@@ -207,16 +241,28 @@ class UzoocodeTUI(App):
             initial_usage=self._cum_usage,
         )
 
-    def _do_resume(self, session_id: str | None) -> None:
-        """Switch the active session (pi's /resume): latest for cwd, or by id."""
+    def _open_resume_picker(self) -> None:
+        """Show a modal list of sessions (own cwd) to pick from."""
         if self._store is None:
             self._note("нет хранилища сессий (запусти с --db)")
             return
-        session = (
-            self._store.get_session(session_id)
-            if session_id
-            else self._store.latest_session(self._cwd)
-        )
+        sessions = [s for s in self._store.list_sessions(self._cwd) if s.message_count > 0]
+        if not sessions:
+            self._note("нет сессий в базе для этого каталога")
+            return
+        self.push_screen(ResumeScreen(sessions), callback=self._on_session_picked)
+
+    def _on_session_picked(self, session_id: str | None) -> None:
+        if session_id is not None:
+            self._do_resume(session_id)
+        self.query_one("#prompt", Input).focus()
+
+    def _do_resume(self, session_id: str) -> None:
+        """Switch the active session to the one with ``session_id`` (pi's /resume)."""
+        if self._store is None:
+            self._note("нет хранилища сессий (запусти с --db)")
+            return
+        session = self._store.get_session(session_id)
         if session is None:
             self._note("нет сессии для resume")
             return
@@ -226,7 +272,10 @@ class UzoocodeTUI(App):
         log = self.query_one("#transcript", RichLog)
         log.clear()
         self._render_history(log)
-        self._note(f"продолжаем сессию {session.id[:8]} ({len(self._base_messages)} сообщений)")
+        title = session.title or "Без названия"
+        self._note(
+            f"продолжаем сессию {title!r} ({len(self._base_messages)} сообщений)"
+        )
 
     def _note(self, text: str) -> None:
         self.query_one("#transcript", RichLog).write(f"[dim]· {text}[/]")

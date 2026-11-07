@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS sessions(
   parent_id TEXT,
   cwd TEXT NOT NULL,
   created_at INTEGER NOT NULL,
-  usage_json TEXT NOT NULL DEFAULT '{}'
+  usage_json TEXT NOT NULL DEFAULT '{}',
+  title TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS entries(
   id TEXT PRIMARY KEY,
@@ -52,6 +53,9 @@ class Session:
     id: str
     cwd: str
     usage: Usage
+    title: str = ""
+    created_at: int = 0
+    message_count: int = 0
 
 
 def default_db_path() -> str:
@@ -71,7 +75,14 @@ class SessionStore:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript(_SCHEMA)
+        self._migrate(conn)
         return conn
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
+        if "title" not in cols:
+            conn.execute("ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''")
 
     # -------------------------------------------------------------- sessions --
 
@@ -84,10 +95,16 @@ class SessionStore:
             )
         return sid
 
+    _SELECT = (
+        "SELECT s.id, s.cwd, s.created_at, s.title, s.usage_json, COUNT(e.id) AS message_count "
+        "FROM sessions s LEFT JOIN entries e ON e.session_id = s.id"
+    )
+
     def latest_session(self, cwd: str) -> Session | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, cwd, usage_json FROM sessions WHERE cwd=? ORDER BY created_at DESC, id DESC LIMIT 1",
+                self._SELECT
+                + " WHERE s.cwd = ? GROUP BY s.id ORDER BY s.created_at DESC, s.id DESC LIMIT 1",
                 (cwd,),
             ).fetchone()
         return self._row_to_session(row) if row else None
@@ -95,9 +112,20 @@ class SessionStore:
     def get_session(self, session_id: str) -> Session | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT id, cwd, usage_json FROM sessions WHERE id=?", (session_id,)
+                self._SELECT + " WHERE s.id = ? GROUP BY s.id", (session_id,)
             ).fetchone()
         return self._row_to_session(row) if row else None
+
+    def list_sessions(self, cwd: str | None = None, limit: int = 50) -> list[Session]:
+        sql = self._SELECT
+        params: tuple = ()
+        if cwd is not None:
+            sql += " WHERE s.cwd = ?"
+            params = (cwd,)
+        sql += " GROUP BY s.id ORDER BY s.created_at DESC, s.id DESC LIMIT ?"
+        with self._connect() as conn:
+            rows = conn.execute(sql, params + (limit,)).fetchall()
+        return [self._row_to_session(r) for r in rows]
 
     def update_usage(self, session_id: str, usage: Usage) -> None:
         with self._connect() as conn:
@@ -108,15 +136,28 @@ class SessionStore:
 
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> Session:
+        keys = row.keys()
         usage = Usage(**json.loads(row["usage_json"]))
-        return Session(id=row["id"], cwd=row["cwd"], usage=usage)
+        return Session(
+            id=row["id"],
+            cwd=row["cwd"],
+            usage=usage,
+            title=row["title"] if "title" in keys else "",
+            created_at=row["created_at"] if "created_at" in keys else 0,
+            message_count=row["message_count"] if "message_count" in keys else 0,
+        )
 
     # -------------------------------------------------------------- entries --
 
     def append_messages(self, session_id: str, messages: list[Message]) -> None:
         """Append messages as new entries in order (tree-ready: parent_id set)."""
         with self._connect() as conn:
+            row = conn.execute("SELECT title FROM sessions WHERE id=?", (session_id,)).fetchone()
             now = int(time.time())
+            if row is not None and not row["title"]:
+                title = _first_user_text(messages)
+                if title:
+                    conn.execute("UPDATE sessions SET title=? WHERE id=?", (title, session_id))
             for i, m in enumerate(messages):
                 conn.execute(
                     "INSERT INTO entries(id, session_id, parent_id, seq, role, payload_json, created_at) "
@@ -178,6 +219,22 @@ def deserialize_message(payload: str) -> Message:
         name=d.get("name"),
         tool_call_id=d.get("tool_call_id"),
     )
+
+
+def _first_user_text(messages: list[Message]) -> str:
+    """First non-empty user line, normalized and truncated — used as session title."""
+    for m in messages:
+        if m.role != "user":
+            continue
+        content = m.content
+        if isinstance(content, str):
+            text = content
+        else:
+            text = "".join(c.text for c in content if isinstance(c, TextContent))
+        text = " ".join(text.split())
+        if text:
+            return text[:60]
+    return ""
 
 
 def _usage_json(usage: Usage) -> str:
