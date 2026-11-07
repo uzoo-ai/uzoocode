@@ -17,6 +17,7 @@ import asyncio
 import queue
 from collections.abc import Callable
 
+from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.containers import ScrollableContainer, Vertical
@@ -96,10 +97,10 @@ class UzoocodeTUI(App):
         self._agent: Agent | None = None
         self._sink: QueueSink | None = None
         self._busy = False
-        # One merged transcript (committed + live) rendered as a single Static in a
-        # ScrollableContainer. Streaming is always contiguous with history — no
-        # separate live region that could detach to the bottom on long sessions.
-        self._lines: list[str] = []
+        # One merged transcript rendered as a single Static. Lines are rich Text
+        # objects (no markup parsing), so arbitrary model/user content — even
+        # strings like "[/ x [" — renders literally without MarkupError.
+        self._lines: list[Text] = []
         self._thinking = ""
         self._answer = ""
         self._dirty = False
@@ -157,51 +158,55 @@ class UzoocodeTUI(App):
 
     # -------------------------------------------------------------- render --
 
-    def _append(self, markup: str) -> None:
-        self._lines.append(markup)
+    def _append_line(self, text: str, style: str = "") -> None:
+        self._lines.append(Text(text, style=style))
         self._dirty = True
 
     def _render(self) -> None:
         if not self._dirty:
             return
         self._dirty = False
-        parts = list(self._lines)
-        live = []
+        body = Text()
+        for line in self._lines:
+            body.append_text(line)
+            body.append("\n")
         if self._thinking:
-            live.append(f"[dim italic]{self._thinking}[/]")
+            body.append("··· " + self._thinking, style="dim italic")
         if self._answer:
-            live.append(f"[white]{self._answer}[/]")
-        if live:
-            parts.append("\n\n".join(live))
-        self.query_one("#transcript", Static).update("\n".join(parts))
+            if self._thinking:
+                body.append("\n\n")
+            body.append(self._answer)
+        self.query_one("#transcript", Static).update(body)
         self.query_one("#body", ScrollableContainer).scroll_end(animate=False)
 
     def _commit_live(self) -> None:
         """Flush the live thinking/answer into the transcript at boundaries."""
         if self._thinking.strip():
-            self._lines.append(f"[dim italic]··· {self._thinking}[/]")
+            self._lines.append(Text("··· " + self._thinking, style="dim italic"))
         if self._answer.strip():
-            self._lines.append(f"[white]{self._answer}[/]")
+            self._lines.append(Text(self._answer, style="white"))
         self._thinking = ""
         self._answer = ""
         self._dirty = True
 
     def _status(self, model: str | None = None, tokens: int | None = None) -> None:
-        bits = []
+        bits = Text()
         if model:
-            bits.append(f"[cyan]{model}[/]")
+            bits.append(model, style="cyan")
         if tokens is not None:
-            bits.append(f"[dim]{tokens} ток.[/]")
-        self.query_one("#status", Static).update("   ".join(bits))
+            if bits:
+                bits.append("   ")
+            bits.append(f"{tokens} ток.", style="dim")
+        self.query_one("#status", Static).update(bits)
 
     # ------------------------------------------------------------- events ---
 
     def _on_event(self, event) -> None:
         if isinstance(event, AgentStart):
             self._status(model=event.model or "(default)")
-            self._append(f"[bold cyan]── модель: {event.model or '(default)'} ──[/]")
+            self._append_line(f"── модель: {event.model or '(default)'} ──", "bold cyan")
         elif isinstance(event, TurnStart):
-            self._append(f"[dim]── оборот {event.turn} ──[/]")
+            self._append_line(f"── оборот {event.turn} ──", "dim")
         elif isinstance(event, MessageReasoning):
             self._thinking += event.text
             self._dirty = True
@@ -213,21 +218,22 @@ class UzoocodeTUI(App):
             desc = repr(event.arguments)
             if len(desc) > _MAX_TOOL_ARGS:
                 desc = desc[:_MAX_TOOL_ARGS] + "..."
-            self._append(f"[yellow]⚙ {event.name}[/] [dim]{desc}[/dim]")
+            self._append_line(f"⚙ {event.name} {desc}", "yellow")
             self._dirty = True
         elif isinstance(event, ToolExecutionEnd):
-            status = "[green]ok[/]" if not event.is_error else "[red]error[/]"
-            self._append(f"  [dim]└─ [{status}] ({event.duration_s:.2f}s)[/]")
+            mark = "ok" if not event.is_error else "error"
+            self._append_line(f"  └─ [{mark}] ({event.duration_s:.2f}s)", "dim")
         elif isinstance(event, UsageReport):
             self._status(tokens=event.usage.total_tokens)
         elif isinstance(event, AgentEnd):
             self._commit_live()
             if event.finish_reason == "error":
-                self._append("[red]── завершение с ошибкой ──[/]")
+                self._append_line("── завершение с ошибкой ──", "red")
             else:
-                self._append(
-                    f"[bold]── готово[/] [dim]({event.finish_reason}, {event.turns} об., "
-                    f"{event.total_usage.total_tokens} ток.)[/]"
+                self._append_line(
+                    f"── готово ({event.finish_reason}, {event.turns} об., "
+                    f"{event.total_usage.total_tokens} ток.)",
+                    "bold",
                 )
             self._busy = False
             self._dirty = True
@@ -237,7 +243,7 @@ class UzoocodeTUI(App):
     def _append_history(self) -> None:
         if not self._base_messages:
             return
-        self._append("[dim]── история сессии ──[/]")
+        self._append_line("── история сессии ──", "dim")
         for m in self._base_messages:
             if m.role == "system":
                 continue
@@ -245,14 +251,14 @@ class UzoocodeTUI(App):
                 for block in m.content:
                     if isinstance(block, Thinking):
                         if block.text.strip():
-                            self._append(f"[dim italic]··· {block.text}[/]")
+                            self._append_line("··· " + block.text, "dim italic")
                     elif isinstance(block, TextContent) and block.text.strip():
-                        self._append(f"[white]{block.text}[/]")
+                        self._append_line(block.text, "white")
                 continue
             if m.role == "user":
-                self._append(f"[bold blue]> {_user_text(m)}[/]")
+                self._append_line(f"> {_user_text(m)}", "bold blue")
             elif m.role == "tool":
-                self._append(f"[dim]⚙ {m.name} …[/]")
+                self._append_line(f"⚙ {m.name} …", "dim")
         self._dirty = True
 
     def _clear_transcript(self) -> None:
@@ -283,7 +289,7 @@ class UzoocodeTUI(App):
         self._busy = True
         self._thinking = ""
         self._answer = ""
-        self._append(f"[bold blue]> {prompt}[/]")
+        self._append_line(f"> {prompt}", "bold blue")
         self._dirty = True
         self._agent.run_in_background(
             prompt,
@@ -295,11 +301,11 @@ class UzoocodeTUI(App):
 
     def _open_resume_picker(self) -> None:
         if self._store is None:
-            self._append("[dim]· нет хранилища сессий (запусти с --db)[/]")
+            self._append_line("· нет хранилища сессий (запусти с --db)", "dim")
             return
         sessions = [s for s in self._store.list_sessions(self._cwd) if s.message_count > 0]
         if not sessions:
-            self._append("[dim]· нет сессий в базе для этого каталога[/]")
+            self._append_line("· нет сессий в базе для этого каталога", "dim")
             return
         self.push_screen(ResumeScreen(sessions), callback=self._on_session_picked)
 
@@ -310,11 +316,11 @@ class UzoocodeTUI(App):
 
     def _do_resume(self, session_id: str) -> None:
         if self._store is None:
-            self._append("[dim]· нет хранилища сессий (запусти с --db)[/]")
+            self._append_line("· нет хранилища сессий (запусти с --db)", "dim")
             return
         session = self._store.get_session(session_id)
         if session is None:
-            self._append("[dim]· нет сессии для resume[/]")
+            self._append_line("· нет сессии для resume", "dim")
             return
         self._session_id = session.id
         self._base_messages = self._store.load_branch(session.id)
@@ -322,7 +328,7 @@ class UzoocodeTUI(App):
         self._clear_transcript()
         self._append_history()
         title = session.title or "Без названия"
-        self._append(f"[dim]· продолжаем сессию {title!r} ({len(self._base_messages)} сообщений)[/]")
+        self._append_line(f"· продолжаем сессию {title!r} ({len(self._base_messages)} сообщений)", "dim")
         self.query_one("#prompt", Input).focus()
 
     def _on_run_done(self, result) -> None:
