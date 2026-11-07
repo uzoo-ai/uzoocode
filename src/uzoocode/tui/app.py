@@ -40,6 +40,7 @@ from uzoocode.ai.types import TextContent, Thinking, Usage
 
 _EMPTY_WAIT_S = 0.002
 _RENDER_INTERVAL_S = 0.03  # ~33fps coalesced repaint; bounds layout churn
+_CHARS_PER_FRAME = 50  # smooth large provider chunks into a steady reveal
 _MAX_TOOL_ARGS = 200
 
 
@@ -101,6 +102,8 @@ class UzoocodeTUI(App):
         self._lines: list[str] = []
         self._thinking = ""
         self._answer = ""
+        self._pending_t = ""  # unseen thinking text awaiting smooth reveal
+        self._pending_a = ""  # unseen answer text awaiting smooth reveal
         self._dirty = False
 
     # ------------------------------------------------------------ widgets ----
@@ -156,8 +159,12 @@ class UzoocodeTUI(App):
         self._lines.append(markup)
         self._dirty = True
 
-    def _append_live(self) -> None:
-        """Commit the in-progress thinking/answer into the transcript lines."""
+    def _commit_live(self) -> None:
+        """Move all pending text into the visible live buffers (flush at boundaries)."""
+        self._thinking += self._pending_t
+        self._pending_t = ""
+        self._answer += self._pending_a
+        self._pending_a = ""
         if self._thinking.strip():
             self._append(f"[dim italic]··· {self._thinking}[/]")
         if self._answer.strip():
@@ -166,9 +173,28 @@ class UzoocodeTUI(App):
         self._answer = ""
         self._dirty = True
 
+    def _reveal(self) -> None:
+        """Reveal at most ``_CHARS_PER_FRAME`` pending chars into live buffers, so a
+        large provider chunk is drawn progressively instead of all at once."""
+        budget = _CHARS_PER_FRAME
+        while budget > 0 and (self._pending_t or self._pending_a):
+            if self._pending_t:
+                take = min(budget, len(self._pending_t))
+                self._thinking += self._pending_t[:take]
+                self._pending_t = self._pending_t[take:]
+            else:
+                take = min(budget, len(self._pending_a))
+                self._answer += self._pending_a[:take]
+                self._pending_a = self._pending_a[take:]
+            budget -= take
+        if self._pending_t or self._pending_a:
+            self._dirty = True  # keep frames coming until fully revealed
+
     def _render(self) -> None:
         if not self._dirty:
             return
+        if self._pending_t or self._pending_a:
+            self._reveal()
         parts = list(self._lines)
         live = []
         if self._thinking:
@@ -198,13 +224,13 @@ class UzoocodeTUI(App):
         elif isinstance(event, TurnStart):
             self._append(f"[dim]── оборот {event.turn} ──[/]")
         elif isinstance(event, MessageReasoning):
-            self._thinking += event.text
+            self._pending_t += event.text
             self._dirty = True
         elif isinstance(event, MessageDelta):
-            self._answer += event.text
+            self._pending_a += event.text
             self._dirty = True
         elif isinstance(event, ToolExecutionStart):
-            self._append_live()
+            self._commit_live()
             desc = repr(event.arguments)
             if len(desc) > _MAX_TOOL_ARGS:
                 desc = desc[:_MAX_TOOL_ARGS] + "..."
@@ -216,7 +242,7 @@ class UzoocodeTUI(App):
         elif isinstance(event, UsageReport):
             self._status(tokens=event.usage.total_tokens)
         elif isinstance(event, AgentEnd):
-            self._append_live()
+            self._commit_live()
             if event.finish_reason == "error":
                 self._append("[red]── завершение с ошибкой ──[/]")
             else:
@@ -254,6 +280,8 @@ class UzoocodeTUI(App):
         self._lines = []
         self._thinking = ""
         self._answer = ""
+        self._pending_t = ""
+        self._pending_a = ""
         self._dirty = True
 
     # ------------------------------------------------------------- events ---
@@ -277,6 +305,8 @@ class UzoocodeTUI(App):
         self._busy = True
         self._thinking = ""
         self._answer = ""
+        self._pending_t = ""
+        self._pending_a = ""
         self._append(f"[bold blue]> {prompt}[/]")
         self._dirty = True
         self._agent.run_in_background(
