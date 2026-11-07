@@ -17,12 +17,17 @@ streaming. Per the project decisions:
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Iterator
 
 import httpx
 
 from uzoocode.ai.provider import to_api_messages
 from uzoocode.ai.types import Message, StreamChunk, ToolCall, Usage
+
+
+class _RetryableConnect(Exception):
+    """Transient transport failure (DNS/connect) that may succeed on retry."""
 
 
 class OpenAICompatProvider:
@@ -42,6 +47,8 @@ class OpenAICompatProvider:
         timeout: float = 600.0,
         extra_headers: dict[str, str] | None = None,
         extra_body: dict[str, Any] | None = None,
+        max_attempts: int = 3,
+        retry_backoff: float = 0.5,
     ) -> None:
         self.name = base_url
         self.base_url = base_url.rstrip("/")
@@ -51,6 +58,8 @@ class OpenAICompatProvider:
         self.timeout = timeout
         self.extra_headers = extra_headers or {}
         self.extra_body = extra_body or {}
+        self.max_attempts = max_attempts
+        self.retry_backoff = retry_backoff
 
     # ------------------------------------------------------------------ wire --
 
@@ -62,10 +71,23 @@ class OpenAICompatProvider:
         tools: list[dict] | None = None,
     ) -> Iterator[StreamChunk]:
         model = model or self.default_model
-        headers = {"Content-Type": "application/json", **self.extra_headers}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        payload = self._build_payload(model, messages, tools)
 
+        # Transient connect/DNS failures (e.g. WSL2's flaky resolver) surface
+        # before any chunk; retry only then to avoid duplicating streamed text.
+        produced = False
+        for attempt in range(self.max_attempts):
+            try:
+                for chunk in self._once(payload):
+                    produced = True
+                    yield chunk
+                return
+            except _RetryableConnect as exc:
+                if produced or attempt == self.max_attempts - 1:
+                    raise RuntimeError(f"provider request failed: {exc}") from exc
+                time.sleep(self.retry_backoff * (attempt + 1))
+
+    def _build_payload(self, model: str, messages: list[Message], tools: list[dict] | None) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": model,
             "messages": to_api_messages(messages),
@@ -77,16 +99,27 @@ class OpenAICompatProvider:
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"
+        return body
+
+    def _once(self, payload: dict[str, Any]) -> Iterator[StreamChunk]:
+        headers = {"Content-Type": "application/json", **self.extra_headers}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
 
         try:
             with httpx.Client(timeout=self.timeout, follow_redirects=True) as client:
                 with client.stream(
-                    "POST", f"{self.base_url}/chat/completions", headers=headers, json=body
+                    "POST", f"{self.base_url}/chat/completions", headers=headers, json=payload
                 ) as resp:
                     resp.raise_for_status()
                     yield from self._read_sse(resp.iter_lines())
+        except httpx.ConnectError as exc:
+            # wraps socket.gaierror EAI_AGAIN (transient DNS) and ConnRefused
+            raise _RetryableConnect(exc) from exc
+        except httpx.HTTPStatusError:
+            raise  # not a transport hiccup; do not retry
         except httpx.HTTPError as exc:
-            raise RuntimeError(f"provider request failed: {exc}") from exc
+            raise _RetryableConnect(exc) from exc
 
     def _read_sse(self, lines: Iterator[str]) -> Iterator[StreamChunk]:
         """Parse standard SSE framing; buffer tool args per index."""
