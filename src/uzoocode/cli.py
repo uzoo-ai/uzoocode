@@ -59,7 +59,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.interactive or (not args.prompt and sys.stdin.isatty()):
         from uzoocode.tui import run_tui
 
-        run_tui(agent_factory, store=store, cwd=cfg.cwd)
+        run_tui(agent_factory, store=store, cwd=cfg.cwd, resume=args.resume)
         return 0
 
     prompt = args.prompt or (sys.stdin.read() if not sys.stdin.isatty() else "")

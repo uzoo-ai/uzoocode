@@ -92,6 +92,13 @@ class SessionStore:
             ).fetchone()
         return self._row_to_session(row) if row else None
 
+    def get_session(self, session_id: str) -> Session | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, cwd, usage_json FROM sessions WHERE id=?", (session_id,)
+            ).fetchone()
+        return self._row_to_session(row) if row else None
+
     def update_usage(self, session_id: str, usage: Usage) -> None:
         with self._connect() as conn:
             conn.execute(

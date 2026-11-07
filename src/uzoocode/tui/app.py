@@ -27,10 +27,18 @@ from uzoocode.agent.events import (
     TurnStart,
     UsageReport,
 )
-from uzoocode.ai.types import Usage
+from uzoocode.ai.types import TextContent, Usage
 
 _POLL_INTERVAL_S = 0.02
 _MAX_TOOL_ARGS = 200
+
+
+def _message_text(m) -> str:
+    """Plain visible text of a Message (assistant/user), ignoring tool calls."""
+    content = m.content
+    if isinstance(content, str):
+        return content
+    return "".join(c.text for c in content if isinstance(c, TextContent))
 
 
 class UzoocodeTUI(App):
@@ -39,11 +47,18 @@ class UzoocodeTUI(App):
     TITLE = "uzoocode"
     BINDINGS = [("ctrl+c", "quit", "Quit"), ("q", "quit", "Quit")]
 
-    def __init__(self, agent_factory: Callable[[], Agent], store=None, cwd: str = "") -> None:
+    def __init__(
+        self,
+        agent_factory: Callable[[], Agent],
+        store=None,
+        cwd: str = "",
+        resume: bool = False,
+    ) -> None:
         super().__init__()
         self._agent_factory = agent_factory
         self._store = store
         self._cwd = cwd
+        self._resume = resume
         self._session_id: str | None = None
         self._base_messages: list | None = None
         self._cum_usage = Usage()
@@ -66,10 +81,38 @@ class UzoocodeTUI(App):
     def on_mount(self) -> None:
         self._agent = self._agent_factory()
         self._new_sink()
+        log = self.query_one("#transcript", RichLog)
         if self._store is not None:
-            self._session_id = self._store.create_session(self._cwd)
+            resumed = None
+            if self._resume:
+                resumed = self._store.latest_session(self._cwd)
+            if resumed is not None:
+                self._session_id = resumed.id
+                self._base_messages = self._store.load_branch(self._session_id)
+                self._cum_usage = resumed.usage
+                self._render_history(log)
+            else:
+                self._session_id = self._store.create_session(self._cwd)
         self.set_interval(_POLL_INTERVAL_S, self._poll)
         self.query_one("#prompt", Input).focus()
+
+    def _render_history(self, log: RichLog) -> None:
+        """Render the resumed session's past messages as read-only history."""
+        if not self._base_messages:
+            return
+        log.write("[dim]── история сессии ──[/]")
+        for m in self._base_messages:
+            if m.role == "system":
+                continue
+            text = _message_text(m).strip()
+            if not text:
+                continue
+            if m.role == "user":
+                log.write(f"[bold blue]> {text}[/]")
+            elif m.role == "assistant":
+                log.write(f"[white]{text}[/]")
+            elif m.role == "tool":
+                log.write(f"[dim]⚙ {m.name} …[/]")
 
     # ------------------------------------------------------------ plumbing --
 
@@ -145,6 +188,13 @@ class UzoocodeTUI(App):
         event.input.value = ""
         if not prompt:
             return
+
+        # Slash command: /resume [<session-id>]
+        if prompt.startswith("/resume"):
+            rest = prompt[len("/resume"):].strip()
+            self._do_resume(rest or None)
+            return
+
         self._busy = True
         self._assistant_buffer = ""
         self.query_one("#streaming", Static).update("")
@@ -156,6 +206,31 @@ class UzoocodeTUI(App):
             initial_messages=self._base_messages,
             initial_usage=self._cum_usage,
         )
+
+    def _do_resume(self, session_id: str | None) -> None:
+        """Switch the active session (pi's /resume): latest for cwd, or by id."""
+        if self._store is None:
+            self._note("нет хранилища сессий (запусти с --db)")
+            return
+        session = (
+            self._store.get_session(session_id)
+            if session_id
+            else self._store.latest_session(self._cwd)
+        )
+        if session is None:
+            self._note("нет сессии для resume")
+            return
+        self._session_id = session.id
+        self._base_messages = self._store.load_branch(session.id)
+        self._cum_usage = session.usage
+        log = self.query_one("#transcript", RichLog)
+        log.clear()
+        self._render_history(log)
+        self._note(f"продолжаем сессию {session.id[:8]} ({len(self._base_messages)} сообщений)")
+
+    def _note(self, text: str) -> None:
+        self.query_one("#transcript", RichLog).write(f"[dim]· {text}[/]")
+        self.query_one("#prompt", Input).focus()
 
     def _on_run_done(self, result) -> None:
         """Runs on the agent thread after the loop finishes; persists to SQLite."""
@@ -171,5 +246,10 @@ class UzoocodeTUI(App):
         self.exit()
 
 
-def run_tui(agent_factory: Callable[[], Agent], store=None, cwd: str = "") -> None:
-    UzoocodeTUI(agent_factory, store=store, cwd=cwd).run()
+def run_tui(
+    agent_factory: Callable[[], Agent],
+    store=None,
+    cwd: str = "",
+    resume: bool = False,
+) -> None:
+    UzoocodeTUI(agent_factory, store=store, cwd=cwd, resume=resume).run()
