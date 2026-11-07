@@ -17,6 +17,7 @@ import asyncio
 import queue
 from collections.abc import Callable
 
+from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.containers import Vertical
@@ -77,7 +78,11 @@ class UzoocodeTUI(App):
 
     TITLE = "uzoocode"
     BINDINGS = [("ctrl+c", "quit", "Quit"), ("q", "quit", "Quit")]
-    CSS = "#transcript { height: 1fr; }"
+    CSS = """
+    #transcript { height: 1fr; }
+    #prompt { dock: bottom; }
+    #status { dock: bottom; }
+    """
 
     def __init__(
         self,
@@ -97,10 +102,13 @@ class UzoocodeTUI(App):
         self._agent: Agent | None = None
         self._sink: QueueSink | None = None
         self._busy = False
-        # Committed content lives in the RichLog (incremental appends); the live
-        # streaming block is a small Static re-rendered per frame (bounded cost).
+        # Everything renders into ONE RichLog: committed lines append cheaply and
+        # the live streaming block is the log's last entry, mutated per frame
+        # (top-down, incremental — no O(transcript-length) re-render and no
+        # detached streaming region).
         self._thinking = ""
         self._answer = ""
+        self._live_idx: int | None = None  # index of the live entry within RichLog
         self._dirty = False
 
     # ------------------------------------------------------------ widgets ----
@@ -109,7 +117,6 @@ class UzoocodeTUI(App):
         yield Header()
         with Vertical():
             yield RichLog(id="transcript", highlight=True, markup=True, wrap=True)
-            yield Static(id="streaming", markup=True)
             yield Input(id="prompt", placeholder="> введите запрос (Ctrl+C для выхода)")
             yield Static(id="status", markup=True)
         yield Footer()
@@ -152,35 +159,63 @@ class UzoocodeTUI(App):
 
     # -------------------------------------------------------------- render --
 
+    def _log(self) -> RichLog:
+        return self.query_one("#transcript", RichLog)
+
+    def _remove_live(self) -> None:
+        if self._live_idx is None:
+            return
+        log = self._log()
+        try:
+            del log.lines[self._live_idx]
+        except IndexError:
+            pass
+        self._live_idx = None
+
     def _append(self, markup: str) -> None:
-        # Committed content: RichLog appends incrementally (cheap, no full re-render).
-        self.query_one("#transcript", RichLog).write(markup)
+        """Append a committed line (removing the live entry first so it stays last)."""
+        self._remove_live()
+        self._log().write(markup)
+
+    def _live_text(self) -> Text:
+        t = Text()
+        if self._thinking:
+            t.append("··· " + self._thinking, style="dim italic")
+        if self._answer:
+            if self._thinking:
+                t.append("\n\n")
+            t.append(self._answer, style="")
+        return t
+
+    def _render(self) -> None:
+        # Throttled (set_interval): update only the live entry of the RichLog in
+        # place — committed lines were already appended. Cost is O(current
+        # message), independent of transcript length; keeps top-down streaming.
+        if not self._dirty:
+            return
+        self._dirty = False
+        if not (self._thinking or self._answer):
+            return
+        log = self._log()
+        if self._live_idx is None:
+            log.write("")  # placeholder -> the live entry
+            self._live_idx = len(log.lines) - 1
+        log.lines[self._live_idx] = self._live_text()
+        log.refresh()
+        log.scroll_end(animate=False)
 
     def _commit_live(self) -> None:
-        """Commit the visible thinking/answer into the transcript at boundaries."""
-        log = self.query_one("#transcript", RichLog)
+        """Flush the live thinking/answer into committed lines at boundaries."""
+        log = self._log()
+        self._remove_live()
         if self._thinking.strip():
             log.write(f"[dim italic]··· {self._thinking}[/]")
         if self._answer.strip():
             log.write(f"[white]{self._answer}[/]")
         self._thinking = ""
         self._answer = ""
-        self.query_one("#streaming", Static).update("")
         self._dirty = False
-
-    def _render(self) -> None:
-        # Only the live streaming block is re-rendered here (bounded to the
-        # current message); committed history lives in the RichLog. This keeps
-        # per-frame cost independent of accumulated transcript length.
-        if not self._dirty:
-            return
-        parts = []
-        if self._thinking:
-            parts.append(f"[dim italic]{self._thinking}[/]")
-        if self._answer:
-            parts.append(f"[white]{self._answer}[/]")
-        self.query_one("#streaming", Static).update("\n\n".join(parts))
-        self._dirty = False
+        log.scroll_end(animate=False)
 
     def _status(self, model: str | None = None, tokens: int | None = None) -> None:
         bits = []
@@ -252,10 +287,10 @@ class UzoocodeTUI(App):
         self._dirty = True
 
     def _clear_transcript(self) -> None:
-        self.query_one("#transcript", RichLog).clear()
+        self._log().clear()
         self._thinking = ""
         self._answer = ""
-        self.query_one("#streaming", Static).update("")
+        self._live_idx = None
         self._dirty = False
 
     # ------------------------------------------------------------- events ---
