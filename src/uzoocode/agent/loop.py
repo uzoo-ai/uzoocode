@@ -92,6 +92,7 @@ def run_agent_loop(
         # --- one model response ---
         assistant_text = ""
         calls: list[ToolCall] = []
+        turn_usage: Usage | None = None
         sink.emit(MessageStart())
         for chunk in models.stream(transcript, tools=tool_defs):
             if chunk.text:
@@ -101,10 +102,15 @@ def run_agent_loop(
             if chunk.finish_reason:
                 finish_reason = chunk.finish_reason
             if chunk.usage:
-                total_usage.prompt_tokens += chunk.usage.prompt_tokens
-                total_usage.completion_tokens += chunk.usage.completion_tokens
-                sink.emit(UsageReport(total_usage))
+                # Cumulative per request: the last usage chunk is authoritative.
+                # Overwrite (not add) so repeated per-chunk usage isn't over-counted.
+                turn_usage = chunk.usage
         sink.emit(MessageEnd())
+
+        if turn_usage:
+            total_usage.prompt_tokens += turn_usage.prompt_tokens
+            total_usage.completion_tokens += turn_usage.completion_tokens
+            sink.emit(UsageReport(total_usage))
 
         if calls and assistant_text:
             # Model emitted both text and tool calls — keep them with the calls.
