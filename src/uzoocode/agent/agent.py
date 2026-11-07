@@ -33,7 +33,14 @@ class Agent:
         self.turn_limit = turn_limit
         self.max_concurrency = max_concurrency
 
-    def run(self, user_input: str, sink: Sink) -> tuple[list[Message], Usage]:
+    def run(
+        self,
+        user_input: str,
+        sink: Sink,
+        *,
+        initial_messages: list[Message] | None = None,
+        initial_usage: Usage | None = None,
+    ) -> tuple[list[Message], Usage]:
         """Run to completion on the calling thread; returns (transcript, usage)."""
         return _loop.run_agent_loop(
             self.models,
@@ -43,21 +50,35 @@ class Agent:
             sink=sink,
             turn_limit=self.turn_limit,
             max_concurrency=self.max_concurrency,
+            initial_messages=initial_messages,
+            initial_usage=initial_usage,
         )
 
     def run_in_background(
-        self, user_input: str, sink: Sink, on_done: Callable[[tuple[list[Message], Usage]], None]
+        self,
+        user_input: str,
+        sink: Sink,
+        on_done: Callable[[tuple[list[Message], Usage]], None],
+        *,
+        initial_messages: list[Message] | None = None,
+        initial_usage: Usage | None = None,
     ) -> threading.Thread:
         """Drive the loop on a daemon thread; ``on_done`` runs on that thread at exit."""
         thread = threading.Thread(
-            target=self._bg_target, args=(user_input, sink, on_done), daemon=True
+            target=self._bg_target,
+            args=(user_input, sink, on_done, initial_messages, initial_usage),
+            daemon=True,
         )
         thread.start()
         return thread
 
-    def _bg_target(self, user_input, sink, on_done) -> None:
+    def _bg_target(self, user_input, sink, on_done, initial_messages, initial_usage) -> None:
         try:
-            result = self.run(user_input, sink)
+            result = self.run(
+                user_input, sink,
+                initial_messages=initial_messages,
+                initial_usage=initial_usage,
+            )
             on_done(result)
         except Exception:
             # Surface fatal errors as an AgentEnd(error); consumer decides how to show.

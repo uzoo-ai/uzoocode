@@ -67,18 +67,30 @@ def run_agent_loop(
     sink: Sink,
     turn_limit: int = DEFAULT_TURN_LIMIT,
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
+    initial_messages: list[Message] | None = None,
+    initial_usage: Usage | None = None,
 ) -> tuple[list[Message], Usage]:
     """Run the loop to completion. Returns the full transcript and total usage.
 
     Blocks the calling thread. For the TUI, run this in a worker thread feeding
     a :class:`QueueSink` consumed by the UI thread.
+
+    When ``initial_messages`` is given (session resume), it is used as the base
+    transcript (it already includes the system/user history) and the new
+    ``user_input`` is appended. ``initial_usage`` carries the session's prior
+    cumulative usage so totals survive resume.
     """
 
-    transcript: list[Message] = [
-        Message.system(system_prompt),
-        Message.user(user_input),
-    ]
+    if initial_messages is not None:
+        transcript = list(initial_messages)
+        transcript.append(Message.user(user_input))
+    else:
+        transcript = [Message.system(system_prompt), Message.user(user_input)]
+
     total_usage = Usage()
+    if initial_usage:
+        total_usage.prompt_tokens += initial_usage.prompt_tokens
+        total_usage.completion_tokens += initial_usage.completion_tokens
     tool_defs = registry.definitions()
 
     sink.emit(AgentStart(model=models.default_model, turn_limit=turn_limit))

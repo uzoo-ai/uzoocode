@@ -27,6 +27,7 @@ from uzoocode.agent.events import (
     TurnStart,
     UsageReport,
 )
+from uzoocode.ai.types import Usage
 
 _POLL_INTERVAL_S = 0.02
 _MAX_TOOL_ARGS = 200
@@ -38,9 +39,14 @@ class UzoocodeTUI(App):
     TITLE = "uzoocode"
     BINDINGS = [("ctrl+c", "quit", "Quit"), ("q", "quit", "Quit")]
 
-    def __init__(self, agent_factory: Callable[[], Agent]) -> None:
+    def __init__(self, agent_factory: Callable[[], Agent], store=None, cwd: str = "") -> None:
         super().__init__()
         self._agent_factory = agent_factory
+        self._store = store
+        self._cwd = cwd
+        self._session_id: str | None = None
+        self._base_messages: list | None = None
+        self._cum_usage = Usage()
         self._agent: Agent | None = None
         self._sink: QueueSink | None = None
         self._busy = False
@@ -60,6 +66,8 @@ class UzoocodeTUI(App):
     def on_mount(self) -> None:
         self._agent = self._agent_factory()
         self._new_sink()
+        if self._store is not None:
+            self._session_id = self._store.create_session(self._cwd)
         self.set_interval(_POLL_INTERVAL_S, self._poll)
         self.query_one("#prompt", Input).focus()
 
@@ -141,11 +149,27 @@ class UzoocodeTUI(App):
         self._assistant_buffer = ""
         self.query_one("#streaming", Static).update("")
         self.query_one("#transcript", RichLog).write(f"[bold blue]> {prompt}[/]")
-        self._agent.run_in_background(prompt, self._sink, lambda _r: None)
+        self._agent.run_in_background(
+            prompt,
+            self._sink,
+            self._on_run_done,
+            initial_messages=self._base_messages,
+            initial_usage=self._cum_usage,
+        )
+
+    def _on_run_done(self, result) -> None:
+        """Runs on the agent thread after the loop finishes; persists to SQLite."""
+        transcript, usage = result
+        prior = self._base_messages if self._base_messages is not None else []
+        if self._store is not None and self._session_id is not None:
+            self._store.append_messages(self._session_id, transcript[len(prior):])
+            self._store.update_usage(self._session_id, usage)
+        self._base_messages = transcript
+        self._cum_usage = usage
 
     def action_quit(self) -> None:
         self.exit()
 
 
-def run_tui(agent_factory: Callable[[], Agent]) -> None:
-    UzoocodeTUI(agent_factory).run()
+def run_tui(agent_factory: Callable[[], Agent], store=None, cwd: str = "") -> None:
+    UzoocodeTUI(agent_factory, store=store, cwd=cwd).run()

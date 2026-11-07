@@ -34,6 +34,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-c", "--config", help="Path to config.yml")
     parser.add_argument("--cwd", help="Working directory for tools")
     parser.add_argument("-m", "--model", help="Override model")
+    parser.add_argument("--db", help="Path to the SQLite session database")
+    parser.add_argument("--continue", dest="resume", action="store_true",
+                        help="Resume the latest session for --cwd")
     args = parser.parse_args(argv)
 
     cfg = Config.load(args.config)
@@ -46,13 +49,17 @@ def main(argv: list[str] | None = None) -> int:
         print("error: no base_url configured (set UZOOCODE_BASE_URL or config.yml)", file=sys.stderr)
         return 2
 
+    from uzoocode.db import SessionStore, default_db_path
+
+    store = SessionStore(args.db or default_db_path())
+
     agent_factory = lambda: build_agent(cfg)
 
     # Default to the TUI when interactive terminal and no one-shot prompt given.
     if args.interactive or (not args.prompt and sys.stdin.isatty()):
         from uzoocode.tui import run_tui
 
-        run_tui(agent_factory)
+        run_tui(agent_factory, store=store, cwd=cfg.cwd)
         return 0
 
     prompt = args.prompt or (sys.stdin.read() if not sys.stdin.isatty() else "")
@@ -60,7 +67,30 @@ def main(argv: list[str] | None = None) -> int:
         print("usage: uzoocode <prompt> | uzoocode -i", file=sys.stderr)
         return 2
 
-    run_print(agent_factory(), prompt)
+    # --- resolve session (fresh or resumed) ---
+    session_id: str | None = None
+    base_messages = None
+    initial_usage = None
+    if args.resume:
+        session = store.latest_session(cfg.cwd)
+        if session is not None:
+            session_id = session.id
+            base_messages = store.load_branch(session_id)
+            initial_usage = session.usage
+            print(f"resuming session {session_id} ({len(base_messages)} messages)", file=sys.stderr)
+    if session_id is None:
+        session_id = store.create_session(cfg.cwd)
+        print(f"new session {session_id}", file=sys.stderr)
+
+    transcript, usage = run_print(
+        agent_factory(), prompt,
+        initial_messages=base_messages,
+        initial_usage=initial_usage,
+    )
+
+    base = base_messages or []
+    store.append_messages(session_id, transcript[len(base):])
+    store.update_usage(session_id, usage)
     return 0
 
 

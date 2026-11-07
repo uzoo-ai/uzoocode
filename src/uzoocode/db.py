@@ -1,0 +1,179 @@
+"""Session persistence — SQLite (WAL) store of sessions and entries.
+
+Per the project decision: SQLite instead of JSONL. Schema keeps a tree shape
+(``sessions.parent_id`` and ``entries.parent_id``) so the active branch
+(leaf -> root) can be rebuilt — the same model pi uses, but indexed.
+
+Thread-safety: a fresh connection is opened per operation, so the agent thread
+and the UI thread never share a connection (SQLite connections are not
+thread-safe by default). Writes are infrequent (per turn end, not per token).
+
+Token accounting: usage is persisted on the session (cumulative), sourced only
+from the provider's ``usage`` field.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+import uuid
+from dataclasses import dataclass
+from typing import Any
+
+from uzoocode.ai.types import Message, TextContent, ToolCall, Usage
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions(
+  id TEXT PRIMARY KEY,
+  parent_id TEXT,
+  cwd TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  usage_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS entries(
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  parent_id TEXT,
+  seq INTEGER NOT NULL,
+  role TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY(session_id) REFERENCES sessions(id)
+);
+CREATE INDEX IF NOT EXISTS idx_entries_session ON entries(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_sessions_cwd ON sessions(cwd, created_at);
+"""
+
+
+@dataclass
+class Session:
+    id: str
+    cwd: str
+    usage: Usage
+
+
+def default_db_path() -> str:
+    data_home = os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share"))
+    return os.path.join(data_home, "uzoocode", "sessions.db")
+
+
+class SessionStore:
+    def __init__(self, path: str) -> None:
+        self.path = path
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        self._connect().close()  # create + apply schema eagerly
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.executescript(_SCHEMA)
+        return conn
+
+    # -------------------------------------------------------------- sessions --
+
+    def create_session(self, cwd: str, parent_id: str | None = None) -> str:
+        sid = str(uuid.uuid4())
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO sessions(id, parent_id, cwd, created_at, usage_json) VALUES (?,?,?,?, '{}')",
+                (sid, parent_id, cwd, int(time.time())),
+            )
+        return sid
+
+    def latest_session(self, cwd: str) -> Session | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, cwd, usage_json FROM sessions WHERE cwd=? ORDER BY created_at DESC, id DESC LIMIT 1",
+                (cwd,),
+            ).fetchone()
+        return self._row_to_session(row) if row else None
+
+    def update_usage(self, session_id: str, usage: Usage) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET usage_json=? WHERE id=?",
+                (_usage_json(usage), session_id),
+            )
+
+    @staticmethod
+    def _row_to_session(row: sqlite3.Row) -> Session:
+        usage = Usage(**json.loads(row["usage_json"]))
+        return Session(id=row["id"], cwd=row["cwd"], usage=usage)
+
+    # -------------------------------------------------------------- entries --
+
+    def append_messages(self, session_id: str, messages: list[Message]) -> None:
+        """Append messages as new entries in order (tree-ready: parent_id set)."""
+        with self._connect() as conn:
+            now = int(time.time())
+            for i, m in enumerate(messages):
+                conn.execute(
+                    "INSERT INTO entries(id, session_id, parent_id, seq, role, payload_json, created_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (
+                        str(uuid.uuid4()),
+                        session_id,
+                        None,
+                        i,
+                        m.role,
+                        serialize_message(m),
+                        now,
+                    ),
+                )
+
+    def load_branch(self, session_id: str) -> list[Message]:
+        """Return the session's messages in order (leaf branch of this session)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT role, payload_json FROM entries WHERE session_id=? ORDER BY seq",
+                (session_id,),
+            ).fetchall()
+        return [deserialize_message(row["payload_json"]) for row in rows]
+
+
+# ------------------------------------------------------------- serialization --
+
+def serialize_message(m: Message) -> str:
+    if isinstance(m.content, list):
+        content: Any = []
+        for c in m.content:
+            if isinstance(c, TextContent):
+                content.append({"type": "text", "text": c.text})
+            elif isinstance(c, ToolCall):
+                content.append(
+                    {"type": "tool_call", "id": c.id, "name": c.name, "arguments": c.arguments}
+                )
+    else:
+        content = m.content
+    return json.dumps(
+        {"role": m.role, "content": content, "name": m.name, "tool_call_id": m.tool_call_id}
+    )
+
+
+def deserialize_message(payload: str) -> Message:
+    d = json.loads(payload)
+    content = d["content"]
+    if isinstance(content, list):
+        items: list[Any] = []
+        for it in content:
+            if it["type"] == "text":
+                items.append(TextContent(it["text"]))
+            elif it["type"] == "tool_call":
+                items.append(ToolCall(it["id"], it["name"], it["arguments"]))
+        content = items
+    return Message(
+        role=d["role"],
+        content=content,
+        name=d.get("name"),
+        tool_call_id=d.get("tool_call_id"),
+    )
+
+
+def _usage_json(usage: Usage) -> str:
+    return json.dumps(
+        {"prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens}
+    )

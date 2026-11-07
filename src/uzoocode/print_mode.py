@@ -48,8 +48,10 @@ class PrintSink(Sink):
             )
 
 
-def run_print(agent: Agent, user_input: str) -> None:
+def run_print(agent: Agent, user_input: str, **run_kwargs):
+    """Run one prompt to completion, streaming events; returns (transcript, usage)."""
     started = time.perf_counter()
     sink = PrintSink()
-    agent.run(user_input, sink)
+    result = agent.run(user_input, sink, **run_kwargs)
     print(f"elapsed {time.perf_counter() - started:.2f}s", file=sys.stderr)
+    return result
