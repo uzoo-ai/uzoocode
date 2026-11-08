@@ -643,6 +643,15 @@ class StreamUI:
             elif token == "enter":
                 if self._picker is not None:
                     self._pick_select()
+                elif self._ac_items:
+                    # A command is highlighted in the autocomplete popup: run it
+                    # (e.g. Enter with /resume selected opens the picker,
+                    # /exit quits) instead of sending the raw "/" to the chat.
+                    name = self._ac_items[self._ac_idx]
+                    self._ac_items = None
+                    self._prompt = ""
+                    self._dirty = True
+                    self.submit("/" + name)
                 else:
                     self.submit(self._prompt)
                     self._prompt = ""
