@@ -57,6 +57,7 @@ _MAX_BACKLOG = 600
 # Slash commands available to the command autocomplete popup.
 _SLASH_COMMANDS = [
     {"name": "resume", "description": "продолжить сессию", "argumentHint": "<номер|id>"},
+    {"name": "exit", "description": "завершить приложение"},
 ]
 
 
@@ -684,12 +685,14 @@ class StreamUI:
         if not p.startswith("/") or " " in p:
             self._ac_items = None
             return
-        ranked = [
-            c["name"]
-            for c in sorted(_SLASH_COMMANDS, key=lambda c: self._fuzzy_score(p[1:], c["name"]))
-            if self._fuzzy_score(p[1:], c["name"]) is not None
+        query = p[1:]
+        scored = [
+            (score, c["name"])
+            for c in _SLASH_COMMANDS
+            if (score := self._fuzzy_score(query, c["name"])) is not None
         ]
-        self._ac_items = ranked if ranked else None
+        scored.sort()
+        self._ac_items = [name for _, name in scored] or None
         if self._ac_items:
             self._ac_idx = min(self._ac_idx, len(self._ac_items) - 1)
 
@@ -784,18 +787,23 @@ class StreamUI:
     # --------------------------------------------------------------- run ----
 
     def submit(self, prompt: str) -> None:
-        if self._busy or self._agent is None and self._agent_factory is None:
-            return
-        prompt = prompt.strip()
+        prompt = (prompt or "").strip()
         if not prompt:
             return
 
+        # Built-in commands always work, even while a run is in progress.
+        if prompt.startswith("/exit"):
+            self._quit = True
+            return
         if prompt.startswith("/resume"):
             rest = prompt[len("/resume"):].strip()
             if rest:
                 self._do_resume(rest)
             else:
                 self._open_picker()
+            return
+
+        if self._busy or self._agent is None and self._agent_factory is None:
             return
 
         self._ensure_runtime()
