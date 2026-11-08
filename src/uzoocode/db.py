@@ -134,6 +134,11 @@ class SessionStore:
                 (_usage_json(usage), session_id),
             )
 
+    def set_title(self, session_id: str, title: str) -> None:
+        """Set the auto-generated session title (no-op if the session is gone)."""
+        with self._connect() as conn:
+            conn.execute("UPDATE sessions SET title=? WHERE id=?", (title, session_id))
+
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> Session:
         keys = row.keys()

@@ -39,7 +39,7 @@ from uzoocode.agent.events import (
     TurnStart,
     UsageReport,
 )
-from uzoocode.ai.types import TextContent, Thinking, Usage
+from uzoocode.ai.types import Message, TextContent, Thinking, Usage
 
 _FRAME_S = 1 / 60
 _MAX_TOOL_ARGS = 200
@@ -109,6 +109,8 @@ class StreamUI:
         # Wall-clock reveal pacing state (see reveal()).
         self._last_reveal: float | None = None
         self._reveal_credit = 0.0
+        self._title_done = False
+        self._first_user_prompt = ""
         self._input_q: "queue.Queue[object]" = queue.Queue()
         self._input_mode = "none"
         self._termios_old = None
@@ -659,6 +661,12 @@ class StreamUI:
         self._ensure_runtime()
         if self._busy:
             return
+        # Lazy session creation, bound to the launch folder: a fresh TUI run
+        # gets its own persistent session so it shows up in /resume (cwd-scoped)
+        # and survives via _on_run_done.
+        if self._store is not None and self._session_id is None:
+            self._session_id = self._store.create_session(self._cwd)
+            self._first_user_prompt = prompt
         self._busy = True
         self._thinking = ""
         self._answer = ""
@@ -709,6 +717,7 @@ class StreamUI:
         self._cum_usage = session.usage
         self._clear_transcript()
         self._append_history()
+        self._title_done = True
         title = session.title or "Без названия"
         self._append_line(
             f"· продолжаем сессию {title!r} ({len(self._base_messages)} сообщений)", "dim"
@@ -722,6 +731,50 @@ class StreamUI:
             self._store.update_usage(self._session_id, usage)
         self._base_messages = transcript
         self._cum_usage = usage
+        # Auto-title a fresh session (one short topic name via the model).
+        if (
+            self._store is not None
+            and self._session_id is not None
+            and not self._title_done
+            and self._agent is not None
+        ):
+            self._title_done = True
+            sid = self._session_id
+            prompt = self._first_user_prompt
+            models = self._agent.models
+            threading.Thread(
+                target=self._generate_title, args=(sid, prompt, models), daemon=True
+            ).start()
+
+    def _generate_title(self, session_id: str, prompt: str, models) -> None:
+        """Best-effort short topic title; on any failure keep the heuristic."""
+        try:
+            title = self._ask_title(models, prompt)
+            if title and self._store is not None:
+                self._store.set_title(session_id, title)
+        except Exception:
+            # Title is cosmetic; never fail the session over it.
+            pass
+
+    @staticmethod
+    def _ask_title(models, prompt: str) -> str:
+        """One-shot: ask the model for a short (2-6 word) session title."""
+        sys = (
+            "Ты — помощник, дающий краткое название диалогу по его теме. "
+            "Ответь ТОЛЬКО одним коротким названием в 2-6 слов, без кавычек, "
+            "без пояснений и без точки."
+        )
+        text = "".join(
+            c.text
+            for c in models.stream(
+                [Message.system(sys), Message.user(prompt)], tools=None
+            )
+            if c.text
+        )
+        text = " ".join(text.split())
+        if len(text) > 60:
+            text = text[:60].rsplit(" ", 1)[0]
+        return text
 
     async def run(self) -> None:
         self._ensure_runtime()
@@ -731,6 +784,7 @@ class StreamUI:
                 self._session_id = resumed.id
                 self._base_messages = self._store.load_branch(self._session_id)
                 self._cum_usage = resumed.usage
+                self._title_done = True
                 self._append_history()
         self._dirty = False
 
