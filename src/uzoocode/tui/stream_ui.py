@@ -456,10 +456,34 @@ class StreamUI:
         folded (`_commit_new_lines`); the live tail (thinking/answer/ac) that
         changes each streaming frame is folded fresh. This keeps a streaming
         re-render O(active tail) instead of O(entire transcript)."""
+        if self._picker is not None:
+            return self._picker_rows()
         self._commit_new_lines()
         width = max(1, self._console.width)
         rows = list(self._committed_rows)
-        rows.extend(self._live_tail_rows(width))
+        tail = self._live_tail_rows(width)
+        # Match full-body folding: it pops one trailing empty segment. The tail
+        # already pops its own; when no tail content follows, the committed
+        # region's trailing empty must be collapsed too (it becomes internal —
+        # and thus kept — once a later line is appended).
+        if not tail and rows and rows[-1] == "":
+            rows.pop()
+        rows.extend(tail)
+        return rows
+
+    def _picker_rows(self) -> list[str]:
+        """Full refresh rows for the modal session picker (open/close forces a
+        full redraw, so no committed-line caching applies)."""
+        picker = self._compose_picker()
+        width = max(1, self._console.width)
+        segs = picker.split("\n")
+        if segs and not segs[-1].plain:
+            segs.pop()
+        rows: list[str] = []
+        for seg in segs:
+            wrapped = list(seg.wrap(self._console, width)) or [Text("")]
+            for wr in wrapped:
+                rows.append(_ansi_row(wr, self._console))
         return rows
 
     def _flush_flow(self) -> None:
