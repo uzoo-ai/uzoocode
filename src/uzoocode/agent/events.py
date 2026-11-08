@@ -63,6 +63,7 @@ class ToolExecutionEnd:
     result: str = ""
     is_error: bool = False
     duration_s: float = 0.0
+    metadata: dict = field(default_factory=dict)
 
 
 @dataclass

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 from typing import Any
 
@@ -60,4 +61,20 @@ class EditTool(Tool):
         except OSError as exc:
             return ToolResult(f"cannot write {full!r}: {exc}", is_error=True)
 
-        return ToolResult(f"replaced {count if replace_all else 1} occurrence(s) in {full}")
+        metadata: dict[str, Any] = {}
+        if new_text != text:
+            diff = "".join(
+                difflib.unified_diff(
+                    text.splitlines(keepends=True),
+                    new_text.splitlines(keepends=True),
+                    fromfile="a/" + path,
+                    tofile="b/" + path,
+                    n=2,
+                )
+            )
+            metadata["diff"] = diff
+
+        return ToolResult(
+            f"replaced {count if replace_all else 1} occurrence(s) in {full}",
+            metadata=metadata,
+        )

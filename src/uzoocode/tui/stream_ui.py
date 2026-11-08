@@ -16,6 +16,7 @@ harness.
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 import queue
 import sys
@@ -25,6 +26,7 @@ from collections.abc import Callable
 
 from rich.console import Console
 from rich.live import Live
+from rich.segment import Segments
 from rich.text import Text
 
 from uzoocode.agent.agent import Agent
@@ -39,10 +41,12 @@ from uzoocode.agent.events import (
     TurnStart,
     UsageReport,
 )
-from uzoocode.ai.types import Message, TextContent, Thinking, Usage
+from uzoocode.ai.types import Message, TextContent, Thinking, ToolCall, Usage
 
 _FRAME_S = 1 / 60
 _MAX_TOOL_ARGS = 200
+_MAX_TOOL_OUTPUT = 2000
+_MAX_DIFF_LINES = 120
 # Read-pace streaming: reveal ~`_CHARS_PER_SECOND` chars/sec on wall-clock
 # (independent of frame rate), so text appears smoothly enough to read as it
 # streams — unlike a fixed per-frame budget, which at 60fps dumps ~40*60=2400
@@ -69,6 +73,51 @@ def _effective_cps(pending: int) -> float:
     return float(_CHARS_PER_SECOND) + _CHARS_PER_SECOND * extra
 
 
+def _build_console() -> Console:
+    """Console for the interactive TUI.
+
+    Rich's default Console() honors a leaked NO_COLOR / TERM=dumb from the
+    launching shell and can report a non-tty stdout, which suppresses ALL color
+    — the green/red edit diff, the yellow tool headers, the status lines render
+    plain white. The TUI is meant to be colorful, so always force real color
+    here. Non-TUI paths opt out with their own explicit plain consoles (the
+    measure harness overrides ``ui._console``; ``--capture`` builds its own).
+    """
+    return Console(force_terminal=True, no_color=False, color_system="truecolor")
+
+
+_ANSI_BUF: io.StringIO | None = None
+_ANSI_CONSOLE: Console | None = None
+
+
+def _ansi_row(text: Text, console: Console) -> str:
+    """Render one transcript row with its rich styles as a real ANSI string.
+
+    ``Console.render`` yields ``Segment``s whose style lives on the segment, not
+    in ``segment.text`` — the old flow renderer joined only ``segment.text``, so
+    every color (yellow tool headers, the green/red edit diff, dim context) was
+    stripped and the whole TUI rendered plain white. Re-render the styled
+    segments through a small ANSI console to keep the colors. The trailing
+    newline rich's renderer appends to each row is dropped (the flow renderer's
+    own separators handle row breaks).
+    """
+    global _ANSI_BUF, _ANSI_CONSOLE
+    if _ANSI_BUF is None:
+        _ANSI_BUF = io.StringIO()
+        _ANSI_CONSOLE = Console(
+            file=_ANSI_BUF,
+            force_terminal=True,
+            no_color=False,
+            color_system=console.color_system or "truecolor",
+        )
+    else:
+        _ANSI_BUF.truncate(0)
+        _ANSI_BUF.seek(0)
+    _ANSI_CONSOLE.print(Segments(console.render(text)), end="", highlight=False)
+    row = _ANSI_BUF.getvalue()
+    return row[:-1] if row.endswith("\n") else row
+
+
 class StreamUI:
     """Renders the agent transcript with an explicit-flush render loop.
 
@@ -88,7 +137,7 @@ class StreamUI:
         self._store = store
         self._cwd = cwd
         self._resume = resume
-        self._console = console or Console()
+        self._console = console or _build_console()
         self._session_id: str | None = None
         self._base_messages: list | None = None
         self._cum_usage = Usage()
@@ -350,12 +399,7 @@ class StreamUI:
         for seg in segs:
             wrapped = list(seg.wrap(self._console, width)) or [Text("")]
             for wr in wrapped:
-                row = "".join(s.text for s in self._console.render(wr)) if ansi else wr.plain
-                # rich's renderer appends a trailing newline to each row; strip
-                # it so the flow renderer's own separators don't double up
-                # (which inserted blank rows and drifted the cursor bookkeeping).
-                if row.endswith("\n"):
-                    row = row[:-1]
+                row = _ansi_row(wr, self._console) if ansi else wr.plain
                 rows.append(row)
         return rows
 
@@ -370,6 +414,8 @@ class StreamUI:
         erasing of content above, no misalignment."""
         self.drain_nowait()
         self.reveal()
+        if self._flow_started and not self._force_full and not self._needs_flush():
+            return
         rows = self._body_terminal_rows(True)
         footer = (self._prompt, self._status)
         if self._flow_started and rows == self._emitted_rows and footer == self._emitted_footer:
@@ -407,12 +453,58 @@ class StreamUI:
         self._emitted_footer = footer
         self._flow_started = True
         self._force_full = False
+        self._mark_flushed()
 
     # ---------------------------------------------------------- commit -----
 
     def _append_line(self, text: str, style: str = "") -> None:
         self._lines.append(Text(text, style=style))
         self._dirty = True
+
+    def _append_diff(self, diff: str) -> None:
+        lines = diff.splitlines()
+        remaining = len(lines) - _MAX_DIFF_LINES
+        for i, raw in enumerate(lines):
+            if i >= _MAX_DIFF_LINES:
+                self._append_line(f"  …diff truncated ({remaining} more lines)", "dim")
+                break
+            line = raw.rstrip("\n")
+            if line.startswith("--- ") or line.startswith("+++ "):
+                continue
+            if line == r"\ No newline at end of file":
+                continue
+            if line.startswith("@@"):
+                style = "cyan"
+            elif line.startswith("+"):
+                style = "green"
+            elif line.startswith("-"):
+                style = "red"
+            elif line.startswith(" "):
+                style = "dim"
+            else:
+                style = ""
+            self._append_line(line, style)
+
+    def _append_tool_body(self, content: str, metadata: dict, style: str) -> None:
+        """Render a tool's output below its ``└─ [ok]/[error]`` line.
+
+        For edits this is the colored diff (metadata["diff"]); for every other
+        tool it's the returned ``content`` (bash stdout/stderr, read/write
+        acknowledgements, ...), truncated to bound huge reads. Mirrored by
+        ``_append_history`` so resumed sessions render identically.
+        """
+        diff = (metadata or {}).get("diff")
+        if diff:
+            self._append_diff(diff)
+            return
+        if content:
+            if len(content) > _MAX_TOOL_OUTPUT:
+                content = (
+                    content[:_MAX_TOOL_OUTPUT]
+                    + f"\n…<truncated {len(content) - _MAX_TOOL_OUTPUT} chars>"
+                )
+            for line in content.splitlines():
+                self._append_line(line, style)
 
     def _commit_live(self) -> None:
         """Flush the live thinking/answer into the transcript at boundaries."""
@@ -459,6 +551,7 @@ class StreamUI:
         elif isinstance(event, ToolExecutionEnd):
             mark = "ok" if not event.is_error else "error"
             self._append_line(f"  └─ [{mark}] ({event.duration_s:.2f}s)", "dim")
+            self._append_tool_body(event.result, event.metadata, "red" if event.is_error else "dim")
         elif isinstance(event, UsageReport):
             self._set_status(tokens=event.usage.total_tokens)
         elif isinstance(event, AgentEnd):
@@ -492,11 +585,18 @@ class StreamUI:
                             self._append_line("··· " + block.text, "dim italic")
                     elif isinstance(block, TextContent) and block.text.strip():
                         self._append_line(block.text, "white")
+                    elif isinstance(block, ToolCall):
+                        desc = repr(block.arguments)
+                        if len(desc) > _MAX_TOOL_ARGS:
+                            desc = desc[:_MAX_TOOL_ARGS] + "..."
+                        self._append_line(f"⚙ {block.name} {desc}", "yellow")
                 continue
             if m.role == "user":
                 self._append_line(f"> {_user_text(m)}", "bold blue")
             elif m.role == "tool":
-                self._append_line(f"⚙ {m.name} …", "dim")
+                meta = m.metadata or {}
+                style = "red" if meta.get("is_error") else "dim"
+                self._append_tool_body(m.content or "", meta, style)
 
     def _clear_transcript(self) -> None:
         self._lines = []

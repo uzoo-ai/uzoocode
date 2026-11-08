@@ -211,7 +211,13 @@ def serialize_message(m: Message) -> str:
     else:
         content = m.content
     return json.dumps(
-        {"role": m.role, "content": content, "name": m.name, "tool_call_id": m.tool_call_id}
+        {
+            "role": m.role,
+            "content": content,
+            "name": m.name,
+            "tool_call_id": m.tool_call_id,
+            "metadata": m.metadata or {},
+        }
     )
 
 
@@ -233,6 +239,7 @@ def deserialize_message(payload: str) -> Message:
         content=content,
         name=d.get("name"),
         tool_call_id=d.get("tool_call_id"),
+        metadata=d.get("metadata") or {},
     )
 
 

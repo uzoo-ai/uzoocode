@@ -54,9 +54,12 @@ def _exec_tool_call(call: ToolCall, registry: ToolRegistry, sink: Sink) -> Messa
         ToolExecutionEnd(
             call.id, call.name, result.content, result.is_error,
             duration_s=time.perf_counter() - started,
+            metadata=result.metadata,
         )
     )
-    return Message.tool_result(call.id, call.name, result.content, result.is_error)
+    return Message.tool_result(
+        call.id, call.name, result.content, result.is_error, metadata=result.metadata
+    )
 
 
 def run_agent_loop(

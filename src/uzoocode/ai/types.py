@@ -51,6 +51,7 @@ class Message:
     content: list[ToolContent] | str
     name: str | None = None          # tool/function name (role == "tool")
     tool_call_id: str | None = None  # ties a tool result back to its call
+    metadata: dict = field(default_factory=dict)  # e.g. edit "diff" for the TUI
 
     @staticmethod
     def system(text: str) -> "Message":
@@ -75,8 +76,16 @@ class Message:
         return Message(role="assistant", content=content)
 
     @staticmethod
-    def tool_result(tool_call_id: str, name: str, content: str, is_error: bool = False) -> "Message":
-        return Message(role="tool", content=content, name=name, tool_call_id=tool_call_id)
+    def tool_result(
+        tool_call_id: str, name: str, content: str, is_error: bool = False,
+        metadata: dict | None = None,
+    ) -> "Message":
+        meta = dict(metadata or {})
+        if is_error:
+            meta["is_error"] = True
+        return Message(
+            role="tool", content=content, name=name, tool_call_id=tool_call_id, metadata=meta
+        )
 
 
 # --- usage / metadata --------------------------------------------------------
