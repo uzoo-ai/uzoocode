@@ -50,8 +50,14 @@ _MAX_TOOL_ARGS = 200
 # speeds up a bit so it doesn't take forever. Only the live thinking/answer
 # region is paced; whole committed lines (tool headers, model markers) land
 # once, like omp.
-_CHARS_PER_SECOND = 250
+_CHARS_PER_SECOND = 100
 _MAX_BACKLOG = 600
+
+
+# Slash commands available to the command autocomplete popup.
+_SLASH_COMMANDS = [
+    {"name": "resume", "description": "продолжить сессию", "argumentHint": "<номер|id>"},
+]
 
 
 def _effective_cps(pending: int) -> float:
@@ -115,6 +121,9 @@ class StreamUI:
         self._picker: list | None = None
         self._pick_idx = 0
         self._force_full = False
+        # Slash-command autocomplete popup (pi-style).
+        self._ac_items: list[str] | None = None
+        self._ac_idx = 0
         self._input_q: "queue.Queue[object]" = queue.Queue()
         self._input_mode = "none"
         self._termios_old = None
@@ -202,6 +211,17 @@ class StreamUI:
             if self._thinking:
                 body.append("\n\n")
             body.append(self._answer)
+        if self._ac_items:
+            body.append("\n")
+            for i, name in enumerate(self._ac_items):
+                cmd = next((c for c in _SLASH_COMMANDS if c["name"] == name), {})
+                desc = cmd.get("description", "")
+                text = f"/{name}  {desc}"
+                if i == self._ac_idx:
+                    body.append("> " + text, style="reverse")
+                else:
+                    body.append("  " + text)
+                body.append("\n")
         return body
 
     def _compose_picker(self) -> Text:
@@ -631,13 +651,19 @@ class StreamUI:
                     self._close_picker()
                 else:
                     self._prompt = self._prompt[:-1]
+                    self._update_ac()
                     self._dirty = True
             elif token == "escape":
                 if self._picker is not None:
                     self._close_picker()
+                elif self._ac_items:
+                    self._ac_items = None
+                    self._dirty = True
             elif isinstance(token, tuple) and token[0] == "key":
                 if self._picker is not None:
                     self._pick_move(token[1])
+                elif self._ac_items:
+                    self._ac_move(token[1])
                 else:
                     self._handle_key(token[1])
             elif isinstance(token, tuple) and token[0] == "scroll":
@@ -649,10 +675,71 @@ class StreamUI:
                     self._autocomplete()
                 else:
                     self._prompt += ch
+                    self._update_ac()
                     self._dirty = True
 
+    def _update_ac(self) -> None:
+        """Recompute the slash-command suggestion list for the current prompt."""
+        p = self._prompt
+        if not p.startswith("/") or " " in p:
+            self._ac_items = None
+            return
+        ranked = [
+            c["name"]
+            for c in sorted(_SLASH_COMMANDS, key=lambda c: self._fuzzy_score(p[1:], c["name"]))
+            if self._fuzzy_score(p[1:], c["name"]) is not None
+        ]
+        self._ac_items = ranked if ranked else None
+        if self._ac_items:
+            self._ac_idx = min(self._ac_idx, len(self._ac_items) - 1)
+
+    @staticmethod
+    def _fuzzy_score(query: str, text: str) -> int | None:
+        """Subsequence fuzzy score (lower = better). None if the query doesn't match."""
+        if not query:
+            return 0
+        qi = 0
+        prev = -2
+        score = 0
+        for i, ch in enumerate(text):
+            if qi < len(query) and ch == query[qi]:
+                gap = i - prev - 1
+                score += 10 - min(gap, 10)
+                prev = i
+                qi += 1
+            else:
+                score += 1
+        if qi != len(query):
+            return None
+        if text.startswith(query):
+            score -= 20
+        return score
+
+    def _ac_move(self, seq: bytes) -> None:
+        if not self._ac_items:
+            return
+        n = len(self._ac_items)
+        if seq == b"[A":
+            self._ac_idx = max(0, self._ac_idx - 1)
+        elif seq == b"[B":
+            self._ac_idx = min(n - 1, self._ac_idx + 1)
+        else:
+            return
+        self._dirty = True
+
+    def _accept_ac(self) -> None:
+        if not self._ac_items:
+            return
+        name = self._ac_items[self._ac_idx]
+        self._prompt = f"/{name} "
+        self._ac_items = None
+        self._dirty = True
+
     def _autocomplete(self) -> None:
-        """Tab: complete a leading '/' command prefix (e.g. '/r' -> '/resume ')."""
+        """Tab: accept the highlighted command suggestion, else prefix-complete."""
+        if self._ac_items:
+            self._accept_ac()
+            return
         if not self._prompt.startswith("/"):
             return
         for cmd in ("/resume",):
