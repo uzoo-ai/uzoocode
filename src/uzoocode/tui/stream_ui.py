@@ -329,7 +329,13 @@ class StreamUI:
         for seg in segs:
             wrapped = list(seg.wrap(self._console, width)) or [Text("")]
             for wr in wrapped:
-                rows.append("".join(s.text for s in self._console.render(wr)) if ansi else wr.plain)
+                row = "".join(s.text for s in self._console.render(wr)) if ansi else wr.plain
+                # rich's renderer appends a trailing newline to each row; strip
+                # it so the flow renderer's own separators don't double up
+                # (which inserted blank rows and drifted the cursor bookkeeping).
+                if row.endswith("\n"):
+                    row = row[:-1]
+                rows.append(row)
         return rows
 
     def _flush_flow(self) -> None:
@@ -364,10 +370,10 @@ class StreamUI:
             # Modal switch (picker open/close): redraw the whole visible screen.
             file.write("\x1b[H\r\x1b[J")
         elif self._flow_started:
-            # Move up to the top row this update replaces. Replacing body tail:
-            # old_tail body rows + footer (blank+prompt+status, footer_h rows).
-            # Footer-only rewrite: footer_h-1 (status end -> first footer row).
-            up = (old_tail + footer_h) if old_tail else (footer_h - 1)
+            # Move up to the top row this update replaces. From the end of the
+            # footer (status) to the first replaced body row k is
+            # old_tail + footer_h - 1 rows (footer_h = blank+prompt+status).
+            up = old_tail + footer_h - 1
             if up > 0:
                 file.write(f"\x1b[{up}A")
             # CUU keeps the column (end of the status line); return to column 0
