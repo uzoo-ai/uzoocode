@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 
 from uzoocode.ai.models import Models
@@ -37,7 +38,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", help="Path to the SQLite session database")
     parser.add_argument("--continue", dest="resume", action="store_true",
                         help="Resume the latest session for --cwd")
+    parser.add_argument("--capture",
+                        help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.WARNING, format="uzoocode %(levelname)s: %(message)s")
 
     cfg = Config.load(args.config)
     if args.cwd:
@@ -48,6 +53,17 @@ def main(argv: list[str] | None = None) -> int:
     if not cfg.base_url:
         print("error: no base_url configured (set UZOOCODE_BASE_URL or config.yml)", file=sys.stderr)
         return 2
+
+    if args.capture:
+        from uzoocode.capture import capture_stream
+
+        prompt = args.prompt or (sys.stdin.read() if not sys.stdin.isatty() else "")
+        if not prompt:
+            print("usage: uzoocode --capture <out.jsonl> <prompt>", file=sys.stderr)
+            return 2
+        n = capture_stream(cfg.base_url, cfg.api_key, cfg.model, args.capture, prompt)
+        print(f"captured {n} chunks -> {args.capture}")
+        return 0
 
     from uzoocode.db import SessionStore, default_db_path
 

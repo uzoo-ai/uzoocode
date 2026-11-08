@@ -1,0 +1,779 @@
+"""Explicit-flush streaming TUI for uzoocode.
+
+Layer isolation (per the project decision): the agent runs in a background
+thread (no asyncio in business logic) and pushes events into a thread-safe
+:class:`QueueSink`. :class:`StreamUI` owns the main-thread render loop.
+
+Rendering model: exactly one full terminal frame is composed per tick and
+written straight to the alt screen on our own ~60fps timer — every exposed
+``reveal()`` step is flushed immediately, so *logged == visible* (no Textual
+compositor batching or rich.Live diff-hook that could coalesce the reveals
+into 3–4-line jumps). ``step_frame()`` provides a headless seam (same
+reveal+flush logic, no terminal control sequences) for the streaming-smoothness
+harness.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import queue
+import sys
+import threading
+import time
+from collections.abc import Callable
+
+from rich.console import Console
+from rich.live import Live
+from rich.text import Text
+
+from uzoocode.agent.agent import Agent
+from uzoocode.agent.events import (
+    AgentEnd,
+    AgentStart,
+    MessageDelta,
+    MessageReasoning,
+    QueueSink,
+    ToolExecutionEnd,
+    ToolExecutionStart,
+    TurnStart,
+    UsageReport,
+)
+from uzoocode.ai.types import TextContent, Thinking, Usage
+
+_FRAME_S = 1 / 60
+_MAX_TOOL_ARGS = 200
+# Read-pace streaming: reveal ~`_CHARS_PER_SECOND` chars/sec on wall-clock
+# (independent of frame rate), so text appears smoothly enough to read as it
+# streams — unlike a fixed per-frame budget, which at 60fps dumps ~40*60=2400
+# chars/sec (effectively "all at once"). A very large backlog (a huge burst)
+# speeds up a bit so it doesn't take forever. Only the live thinking/answer
+# region is paced; whole committed lines (tool headers, model markers) land
+# once, like omp.
+_CHARS_PER_SECOND = 250
+_MAX_BACKLOG = 600
+
+
+def _effective_cps(pending: int) -> float:
+    """Reading pace, gently escalated when the backlog grows very large."""
+    if pending <= _MAX_BACKLOG:
+        return float(_CHARS_PER_SECOND)
+    extra = min(3, pending // 2000)  # +1x per ~2000 pending chars, capped
+    return float(_CHARS_PER_SECOND) + _CHARS_PER_SECOND * extra
+
+
+class StreamUI:
+    """Renders the agent transcript with an explicit-flush render loop.
+
+    Headless seam: construct with an ``agent_factory`` (no store), then drive
+    ``submit()`` / ``step_frame()`` manually; see ``scripts/measure_streaming.py``.
+    """
+
+    def __init__(
+        self,
+        agent_factory: Callable[[], Agent],
+        store=None,
+        cwd: str = "",
+        resume: bool = False,
+        console: Console | None = None,
+    ) -> None:
+        self._agent_factory = agent_factory
+        self._store = store
+        self._cwd = cwd
+        self._resume = resume
+        self._console = console or Console()
+        self._session_id: str | None = None
+        self._base_messages: list | None = None
+        self._cum_usage = Usage()
+        self._agent: Agent | None = None
+        self._sink: QueueSink | None = None
+        self._busy = False
+        # Committed transcript lines are rich Text objects (no markup parsing),
+        # so arbitrary model/user content — even "[/ x [" — renders literally.
+        self._lines: list[Text] = []
+        # Incoming stream text lands here first and is revealed gradually by
+        # reveal() (bounded per frame), so bursts don't jump on screen.
+        self._pending_t = ""
+        self._pending_a = ""
+        self._thinking = ""
+        self._answer = ""
+        self._status: str = ""
+        self._prompt = ""
+        # Lines scrolled up from the bottom; 0 = latest (bottom-aligned).
+        self._scroll = 0
+        # Streaming-smoothness instrumentation: (monotonic, visible chars) per
+        # flushed frame. Read by scripts/measure_streaming.py for a verdict.
+        self._measure: list[tuple[float, int]] = []
+        self._dirty = False
+        self._quit = False
+        # Wall-clock reveal pacing state (see reveal()).
+        self._last_reveal: float | None = None
+        self._reveal_credit = 0.0
+        self._input_q: "queue.Queue[object]" = queue.Queue()
+        self._input_mode = "none"
+        self._termios_old = None
+        self._mouse_on = False
+        # Flow-renderer state: which body rows and footer were physically written.
+        self._emitted_rows: list[str] = []
+        self._emitted_footer = ("", "")
+        self._flow_started = False
+        # Last-flushed frame snapshot, to skip redundant refreshes. `_last_prompt`
+        # starts as a sentinel so the very first tick always draws a frame.
+        self._last_visible = ("", "")
+        self._last_prompt: str | None = None
+        self._last_status = ""
+        self._last_scroll = 0
+
+    # ------------------------------------------------------------ runtime --
+
+    def _ensure_runtime(self) -> None:
+        """Create the agent + sink on first use (works headless, pre-run())."""
+        if self._agent is None:
+            self._agent = self._agent_factory()
+            self._new_sink()
+
+    def _new_sink(self) -> None:
+        self._sink = QueueSink()
+
+    def drain_nowait(self) -> None:
+        """Pull every available agent event into state (dirty/pending)."""
+        if self._sink is None:
+            return
+        while True:
+            try:
+                event = self._sink.queue.get_nowait()
+            except queue.Empty:
+                break
+            self._on_event(event)
+
+    # ------------------------------------------------------------ reveal ---
+
+    def reveal(self) -> None:
+        """Pace streamed text into the visible `_thinking`/`_answer` at a steady
+        read-pace (``_effective_cps`` chars/sec on wall-clock), thinking first,
+        preserving stream order. Time-based, so the rate is the same whether we
+        run at 60fps, 30fps, or from a headless harness."""
+        pending = len(self._pending_t) + len(self._pending_a)
+        if pending == 0:
+            self._last_reveal = None
+            self._reveal_credit = 0.0
+            return
+        now = time.monotonic()
+        if self._last_reveal is None:
+            # Jump-start so the first characters appear immediately.
+            self._last_reveal = now
+            self._reveal_credit += _effective_cps(pending) * 0.15
+        else:
+            self._reveal_credit += (now - self._last_reveal) * _effective_cps(pending)
+            self._last_reveal = now
+        budget = int(self._reveal_credit)
+        self._reveal_credit -= budget
+        if budget <= 0:
+            return
+        budget = min(budget, pending)
+        if self._pending_t:
+            take = min(budget, len(self._pending_t))
+            self._thinking += self._pending_t[:take]
+            self._pending_t = self._pending_t[take:]
+            budget -= take
+        if budget > 0 and self._pending_a:
+            take = min(budget, len(self._pending_a))
+            self._answer += self._pending_a[:take]
+            self._pending_a = self._pending_a[take:]
+
+    # ------------------------------------------------------------- frame ---
+
+    def _compose_body(self) -> Text:
+        body = Text()
+        for line in self._lines:
+            body.append_text(line)
+            body.append("\n")
+        if self._thinking:
+            body.append("··· " + self._thinking, style="dim italic")
+        if self._answer:
+            if self._thinking:
+                body.append("\n\n")
+            body.append(self._answer)
+        return body
+
+    def _footer(self) -> Text:
+        f = Text()
+        f.append(f"> {self._prompt}")
+        if self._status:
+            f.append("\n" + self._status)
+        return f
+
+    def compose(self, height: int | None = None) -> Text:
+        """The single frame: committed lines + live thinking/answer + blank +
+        prompt + status. Pure function of state (no I/O). With ``height`` the
+        body region is windowed to fit, honoring ``_scroll`` (prompt/status
+        stay pinned at the bottom)."""
+        body = self._compose_body()
+        footer = self._footer()
+        frame = Text()
+        if height is None:
+            frame.append_text(body)
+            frame.append("\n")
+            frame.append_text(footer)
+            return frame
+        # Window the body to `height` terminal rows, keeping prompt/status pinned.
+        # Rows are counted AFTER folding long lines to the terminal width, so
+        # the frame never overflows the viewport — an overflow would make the
+        # terminal scroll each frame and pile the same text into scrollback
+        # (duplicated text when scrolling up with the native scrollbar).
+        footer_rows = 1 + (1 if self._status else 0)
+        avail = max(0, height - footer_rows - 1)  # 1 blank separator row
+        width = max(1, self._console.width)
+        segs = list(body.split("\n"))
+        if segs and not segs[-1].plain:
+            segs.pop()
+        # Fold each logical line to the terminal width -> exact terminal rows.
+        grid: list[Text] = []
+        for seg in segs:
+            wrapped = list(seg.wrap(self._console, width))
+            grid.extend(wrapped if wrapped else [Text("")])
+        total = len(grid)
+        end = max(0, total - self._scroll)
+        start = max(0, end - avail)
+        for r in grid[start:end]:
+            frame.append_text(r)
+            frame.append("\n")
+        frame.append("\n")
+        frame.append_text(footer)
+        return frame
+
+    def render_frame_text(self) -> str:
+        """Plain text of the full frame (headless seam for the measure harness)."""
+        return self.compose().plain
+
+    def _needs_flush(self) -> bool:
+        vis = (self._thinking, self._answer)
+        return (
+            self._dirty
+            or vis != self._last_visible
+            or self._prompt != self._last_prompt
+            or self._status != self._last_status
+            or self._scroll != self._last_scroll
+        )
+
+    def _mark_flushed(self) -> None:
+        self._last_visible = (self._thinking, self._answer)
+        self._last_prompt = self._prompt
+        self._last_status = self._status
+        self._last_scroll = self._scroll
+        # Keep frames coming until the pending buffer is fully drained.
+        self._dirty = bool(self._pending_t or self._pending_a)
+
+    def _flush(self, live) -> None:
+        """One render tick: drain events, reveal, flush exactly one frame.
+
+        With a ``Live`` (terminal mode) the composed frame is pushed through
+        ``live.update()`` + ``live.refresh()`` — rich.Live redraws IN PLACE
+        (cursor movement + per-row diffs), never erasing the whole screen each
+        frame, so the terminal's native scrollback stays clean (no duplicate or
+        incremental frames piling up, exactly like omp). ``live=None`` is the
+        headless seam: same reveal+flush with no control sequences."""
+        self.drain_nowait()
+        self.reveal()
+        if not self._needs_flush():
+            return
+        composed = self.compose()  # full frame; Live overflow shows it in normal buffer
+        if live is not None:
+            live.update(composed)
+            live.refresh()
+        else:
+            self._console.print(composed, end="")
+        self._measure.append((time.monotonic(), len(self._thinking) + len(self._answer)))
+        self._mark_flushed()
+
+    def step_frame(self) -> int:
+        """Headless tick: one reveal+flush with no Live. Returns visible chars."""
+        self._flush(None)
+        return len(self._thinking) + len(self._answer)
+
+    # ------------------------------------------------ flow renderer (normal) -
+
+    def _body_terminal_rows(self, ansi: bool) -> list[str]:
+        """The transcript body as terminal rows (each <= console width). With
+        ``ansi=True`` they carry styling; plain otherwise. Used by the flow
+        renderer so the native scrollback gets real session content."""
+        body = self._compose_body()
+        width = max(1, self._console.width)
+        segs = list(body.split("\n"))
+        if segs and not segs[-1].plain:
+            segs.pop()
+        rows: list[str] = []
+        for seg in segs:
+            wrapped = list(seg.wrap(self._console, width)) or [Text("")]
+            for wr in wrapped:
+                rows.append("".join(s.text for s in self._console.render(wr)) if ansi else wr.plain)
+        return rows
+
+    def _flush_flow(self) -> None:
+        """Write the growing transcript APPEND-style on the normal buffer.
+
+        Each body row is written to the terminal once, so it lands in the
+        terminal's native scrollback exactly once (no duplicate copies). Each
+        rewrite anchors at the ABSOLUTE bottom of the viewport (CUP to the last
+        row) before moving up the small tail+footer, so the cursor arithmetic
+        stays inside the viewport even after the terminal scrolls — no stray
+        erasing of content above, no misalignment."""
+        self.drain_nowait()
+        self.reveal()
+        rows = self._body_terminal_rows(True)
+        footer = (self._prompt, self._status)
+        if self._flow_started and rows == self._emitted_rows and footer == self._emitted_footer:
+            return
+        k = 0
+        while (
+            k < len(self._emitted_rows) and k < len(rows) and rows[k] == self._emitted_rows[k]
+        ):
+            k += 1
+        old_tail = len(self._emitted_rows) - k  # previously-emitted rows being replaced
+        footer_h = 2 + (1 if self._status else 0)  # blank + prompt (+ status)
+        file = self._console.file
+        text = "".join(r + "\n" for r in rows[k:])
+        text += "\n"
+        text += f"> {self._prompt}"
+        if self._status:
+            text += "\n" + self._status
+        if self._flow_started:
+            # Move up to the top row this update replaces. Replacing body tail:
+            # old_tail body rows + footer (blank+prompt+status, footer_h rows).
+            # Footer-only rewrite: footer_h-1 (status end -> first footer row).
+            up = (old_tail + footer_h) if old_tail else (footer_h - 1)
+            if up > 0:
+                file.write(f"\x1b[{up}A")
+            # CUU keeps the column (end of the status line); return to column 0
+            # so \x1b[J clears whole lines and the rewrite starts at the left
+            # edge (no leftover prefix / no shifted indentation).
+            file.write("\r\x1b[J")
+        file.write(text)
+        file.flush()
+        self._emitted_rows = rows
+        self._emitted_footer = footer
+        self._flow_started = True
+
+    # ---------------------------------------------------------- commit -----
+
+    def _append_line(self, text: str, style: str = "") -> None:
+        self._lines.append(Text(text, style=style))
+        self._dirty = True
+
+    def _commit_live(self) -> None:
+        """Flush the live thinking/answer into the transcript at boundaries."""
+        if self._thinking.strip():
+            self._lines.append(Text("··· " + self._thinking, style="dim italic"))
+        if self._answer.strip():
+            self._lines.append(Text(self._answer, style="white"))
+        self._thinking = ""
+        self._answer = ""
+        self._dirty = True
+
+    def _set_status(self, model: str | None = None, tokens: int | None = None) -> None:
+        bits = ""
+        if model:
+            bits += model
+        if tokens is not None:
+            if bits:
+                bits += "   "
+            bits += f"{tokens} ток."
+        self._status = bits
+        self._dirty = True
+
+    # ------------------------------------------------------------- events --
+
+    def _on_event(self, event) -> None:
+        if isinstance(event, AgentStart):
+            self._set_status(model=event.model or "(default)")
+            self._append_line(f"── модель: {event.model or '(default)'} ──", "bold cyan")
+        elif isinstance(event, TurnStart):
+            self._append_line(f"── оборот {event.turn} ──", "dim")
+        elif isinstance(event, MessageReasoning):
+            self._pending_t += event.text
+            self._dirty = True
+        elif isinstance(event, MessageDelta):
+            self._pending_a += event.text
+            self._dirty = True
+        elif isinstance(event, ToolExecutionStart):
+            self._commit_live()
+            desc = repr(event.arguments)
+            if len(desc) > _MAX_TOOL_ARGS:
+                desc = desc[:_MAX_TOOL_ARGS] + "..."
+            self._append_line(f"⚙ {event.name} {desc}", "yellow")
+            self._dirty = True
+        elif isinstance(event, ToolExecutionEnd):
+            mark = "ok" if not event.is_error else "error"
+            self._append_line(f"  └─ [{mark}] ({event.duration_s:.2f}s)", "dim")
+        elif isinstance(event, UsageReport):
+            self._set_status(tokens=event.usage.total_tokens)
+        elif isinstance(event, AgentEnd):
+            self._commit_live()
+            if event.finish_reason == "error":
+                self._append_line("── завершение с ошибкой ──", "red")
+                if event.error:
+                    self._append_line(event.error, "red")
+            else:
+                self._append_line(
+                    f"── готово ({event.finish_reason}, {event.turns} об., "
+                    f"{event.total_usage.total_tokens} ток.)",
+                    "bold",
+                )
+            self._busy = False
+            self._dirty = True
+
+    # --------------------------------------------------------- history ui ---
+
+    def _append_history(self) -> None:
+        if not self._base_messages:
+            return
+        self._append_line("── история сессии ──", "dim")
+        for m in self._base_messages:
+            if m.role == "system":
+                continue
+            if m.role == "assistant":
+                for block in m.content:
+                    if isinstance(block, Thinking):
+                        if block.text.strip():
+                            self._append_line("··· " + block.text, "dim italic")
+                    elif isinstance(block, TextContent) and block.text.strip():
+                        self._append_line(block.text, "white")
+                continue
+            if m.role == "user":
+                self._append_line(f"> {_user_text(m)}", "bold blue")
+            elif m.role == "tool":
+                self._append_line(f"⚙ {m.name} …", "dim")
+
+    def _clear_transcript(self) -> None:
+        self._lines = []
+        self._thinking = ""
+        self._answer = ""
+        self._pending_t = ""
+        self._pending_a = ""
+        self._dirty = False
+
+    # -------------------------------------------------------------- input ---
+
+    def _start_input(self) -> threading.Thread | None:
+        try:
+            import termios
+            import tty
+        except ImportError:
+            # Windows fallback: blocking line-mode input (no scroll keys).
+            self._input_mode = "line"
+            return None
+        self._input_mode = "raw"
+        fd = sys.stdin.fileno()
+        import termios
+        import tty
+
+        self._termios_old = termios.tcgetattr(fd)
+        tty.setraw(fd)
+        # tty.setraw disables output post-processing (OPOST/ONLCR) on the shared
+        # terminal, so a bare "\n" moves the cursor DOWN without returning to
+        # column 0 — every frame row after the first would be offset right by
+        # the previous row's length (the broken side-by-side stacking). Re-enable
+        # CRLF translation on the OUTPUT side; input stays raw (per-char, no
+        # echo, ISIG off -> we handle Ctrl+C as a byte ourselves).
+        try:
+            attrs = list(termios.tcgetattr(fd))
+            attrs[1] |= termios.OPOST | termios.ONLCR
+            termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
+        except (OSError, ValueError):
+            pass
+        th = threading.Thread(target=self._input_reader, args=(fd,), daemon=True)
+        th.start()
+        return th
+
+    def _input_reader(self, fd: int) -> None:
+        while not self._quit:
+            try:
+                import select
+
+                r, _, _ = select.select([fd], [], [], 0.1)
+                if not r:
+                    continue
+                token = self._read_key(fd)
+            except (OSError, ValueError):
+                break
+            if token is None:
+                continue
+            self._input_q.put(token)
+            if token == "ctrl_c":
+                break
+
+    def _read_key(self, fd: int):
+        import os as _os
+
+        first = _os.read(fd, 1)
+        if not first:
+            return "ctrl_c"  # EOF -> treat as quit
+        if first == b"\x03":
+            return "ctrl_c"
+        if first in (b"\r", b"\n"):
+            return "enter"
+        if first in (b"\x7f", b"\x08"):
+            return "backspace"
+        if first == b"\x1b":
+            nxt = _os.read(fd, 1)
+            if not nxt:
+                return "escape"
+            if nxt == b"[":
+                c = _os.read(fd, 1)
+                if not c:
+                    return "escape"
+                if c == b"<":
+                    # SGR mouse: \x1b[<Cb;Cx;Cy M/m  (wheel up=64, down=65)
+                    seq = b"<"
+                    while True:
+                        cc = _os.read(fd, 1)
+                        if not cc:
+                            return "escape"
+                        seq += cc
+                        if cc in (b"M", b"m"):
+                            break
+                    try:
+                        button = int(seq[1:-1].split(b";")[0])
+                    except (ValueError, IndexError):
+                        return "escape"
+                    if button == 64:      # wheel up -> view older
+                        return ("scroll", 3)
+                    if button == 65:      # wheel down -> view newer
+                        return ("scroll", -3)
+                    return "escape"
+                if c == b"~":
+                    d = _os.read(fd, 1)
+                    return ("key", b"[" + c + d) if d else "escape"
+                return ("key", b"[" + c)
+            if nxt == b"O":
+                c = _os.read(fd, 1)
+                return ("key", b"O" + c) if c else "escape"
+            return "escape"
+        return self._read_char(fd, first)
+
+    @staticmethod
+    def _read_char(fd: int, first: bytes):
+        """Decode one printable character (ASCII or a full multi-byte UTF-8
+        sequence) so non-Latin input (e.g. Cyrillic) reaches the prompt."""
+        b = first[0]
+        if b < 0x80:
+            return ("char", chr(b))
+        if 0xC2 <= b <= 0xDF:      # 2-byte UTF-8
+            n = 2
+        elif 0xE0 <= b <= 0xEF:    # 3-byte UTF-8
+            n = 3
+        elif 0xF0 <= b <= 0xF4:    # 4-byte UTF-8
+            n = 4
+        else:
+            return None  # stray continuation/invalid lead — drop
+        raw = first
+        while len(raw) < n:
+            more = os.read(fd, 1)
+            if not more:
+                break
+            raw += more
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        return ("char", text)
+
+    def _process_input(self) -> None:
+        while True:
+            try:
+                token = self._input_q.get_nowait()
+            except queue.Empty:
+                return
+            if token == "ctrl_c":
+                self._quit = True
+            elif token == "enter":
+                self.submit(self._prompt)
+                self._prompt = ""
+                self._dirty = True
+            elif token == "backspace":
+                self._prompt = self._prompt[:-1]
+                self._dirty = True
+            elif token == "escape":
+                pass
+            elif isinstance(token, tuple) and token[0] == "key":
+                self._handle_key(token[1])
+            elif isinstance(token, tuple) and token[0] == "scroll":
+                self._scroll = max(0, self._scroll + token[1])
+                self._dirty = True
+            elif isinstance(token, tuple) and token[0] == "char":
+                # `_read_char` yields a decoded `str` (ASCII or full UTF-8), so
+                # non-Latin input (Cyrillic, etc.) lands in the prompt.
+                self._prompt += token[1]
+                self._dirty = True
+
+    def _handle_key(self, seq: bytes) -> None:
+        if seq == b"[A":  # Up
+            self._scroll += 1
+        elif seq == b"[B":  # Down
+            self._scroll = max(0, self._scroll - 1)
+        elif seq == b"[5~":  # PageUp
+            self._scroll += 10
+        elif seq == b"[6~":  # PageDown
+            self._scroll = max(0, self._scroll - 10)
+        elif seq in (b"[H", b"[1~", b"OH"):  # Home -> top
+            self._scroll = 10**6
+        elif seq in (b"[F", b"[4~", b"OF"):  # End -> latest
+            self._scroll = 0
+
+    async def _line_input_loop(self) -> None:
+        """Windows fallback: read whole lines off stdin (no scroll keys)."""
+        loop = asyncio.get_running_loop()
+        while not self._quit:
+            val = await loop.run_in_executor(None, sys.stdin.readline)
+            if not val:
+                self._quit = True
+                break
+            self.submit(val.rstrip("\n"))
+
+    def _restore_input(self) -> None:
+        if self._input_mode == "raw" and self._termios_old is not None:
+            try:
+                import termios
+
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self._termios_old)
+            except (OSError, ValueError):
+                pass
+
+    # --------------------------------------------------------------- run ----
+
+    def submit(self, prompt: str) -> None:
+        if self._busy or self._agent is None and self._agent_factory is None:
+            return
+        prompt = prompt.strip()
+        if not prompt:
+            return
+
+        if prompt.startswith("/resume"):
+            rest = prompt[len("/resume"):].strip()
+            if rest:
+                self._do_resume(rest)
+            else:
+                self._open_resume_list()
+            return
+
+        self._ensure_runtime()
+        if self._busy:
+            return
+        self._busy = True
+        self._thinking = ""
+        self._answer = ""
+        self._pending_t = ""
+        self._pending_a = ""
+        self._append_line(f"> {prompt}", "bold blue")
+        self._dirty = True
+        self._agent.run_in_background(
+            prompt,
+            self._sink,
+            self._on_run_done,
+            initial_messages=self._base_messages,
+            initial_usage=self._cum_usage,
+        )
+
+    def _open_resume_list(self) -> None:
+        if self._store is None:
+            self._append_line("· нет хранилища сессий (запусти с --db)", "dim")
+            return
+        sessions = [
+            s for s in self._store.list_sessions(self._cwd, limit=50) if s.message_count > 0
+        ]
+        if not sessions:
+            self._append_line("· нет сессий в базе для этого каталога", "dim")
+            return
+        for i, s in enumerate(sessions, start=1):
+            title = s.title or "Без названия"
+            self._append_line(f"{i}. {title} · {s.cwd} · {s.message_count} смс", "white")
+        self._append_line("набери /resume <i>", "dim")
+
+    def _do_resume(self, arg: str) -> None:
+        if self._store is None:
+            self._append_line("· нет хранилища сессий (запусти с --db)", "dim")
+            return
+        sessions = [
+            s for s in self._store.list_sessions(self._cwd, limit=50) if s.message_count > 0
+        ]
+        if arg.isdigit() and sessions:
+            idx = int(arg)
+            if 1 <= idx <= len(sessions):
+                arg = sessions[idx - 1].id
+        session = self._store.get_session(arg)
+        if session is None:
+            self._append_line("· нет сессии для resume", "dim")
+            return
+        self._session_id = session.id
+        self._base_messages = self._store.load_branch(session.id)
+        self._cum_usage = session.usage
+        self._clear_transcript()
+        self._append_history()
+        title = session.title or "Без названия"
+        self._append_line(
+            f"· продолжаем сессию {title!r} ({len(self._base_messages)} сообщений)", "dim"
+        )
+
+    def _on_run_done(self, result) -> None:
+        transcript, usage = result
+        prior = self._base_messages if self._base_messages is not None else []
+        if self._store is not None and self._session_id is not None:
+            self._store.append_messages(self._session_id, transcript[len(prior):])
+            self._store.update_usage(self._session_id, usage)
+        self._base_messages = transcript
+        self._cum_usage = usage
+
+    async def run(self) -> None:
+        self._ensure_runtime()
+        if self._resume and self._store is not None:
+            resumed = self._store.latest_session(self._cwd)
+            if resumed is not None:
+                self._session_id = resumed.id
+                self._base_messages = self._store.load_branch(self._session_id)
+                self._cum_usage = resumed.usage
+                self._append_history()
+        self._dirty = False
+
+        input_thread = self._start_input()
+        line_loop: asyncio.Task | None = None
+        if self._input_mode == "line":
+            line_loop = asyncio.create_task(self._line_input_loop())
+        console = self._console
+        # omp-style: NORMAL screen buffer so the terminal's NATIVE scrollbar
+        # works (normal buffer keeps real scrollback). "Isolation" from bash =
+        # clearing screen + scrollback on entry ("\x1b[2J\x1b[H\x1b[3J"), like
+        # pi's main screen. We write the transcript APPEND-style (each line
+        # once), so it accumulates in native scrollback exactly once — no
+        # duplicate copies — while only the tail + prompt/status reset in place.
+        console.show_cursor(False)
+        sys.stdout.write("\x1b[2J\x1b[H\x1b[3J")
+        sys.stdout.flush()
+        try:
+            while not self._quit:
+                tick_start = time.monotonic()
+                self._process_input()
+                self._flush_flow()
+                elapsed = time.monotonic() - tick_start
+                await asyncio.sleep(max(0.0, _FRAME_S - elapsed))
+        finally:
+            self._restore_input()
+            console.show_cursor(True)
+            sys.stdout.write("\x1b[2J\x1b[H")
+            sys.stdout.flush()
+            if line_loop is not None:
+                line_loop.cancel()
+
+
+def _user_text(m) -> str:
+    if isinstance(m.content, str):
+        return m.content
+    return "".join(c.text for c in m.content if isinstance(c, TextContent))
+
+
+def run_tui(
+    agent_factory: Callable[[], Agent],
+    store=None,
+    cwd: str = "",
+    resume: bool = False,
+) -> None:
+    asyncio.run(StreamUI(agent_factory, store=store, cwd=cwd, resume=resume).run())

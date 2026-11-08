@@ -17,6 +17,7 @@ streaming. Per the project decisions:
 from __future__ import annotations
 
 import json
+import socket
 import time
 from typing import Any, Iterator
 
@@ -28,6 +29,10 @@ from uzoocode.ai.types import Message, StreamChunk, ToolCall, Usage
 
 class _RetryableConnect(Exception):
     """Transient transport failure (DNS/connect) that may succeed on retry."""
+
+
+# Cap per-attempt retry sleep so a long DNS-ride-out window doesn't back off too hard.
+_MAX_BACKOFF_S = 2.0
 
 
 class OpenAICompatProvider:
@@ -49,6 +54,7 @@ class OpenAICompatProvider:
         extra_body: dict[str, Any] | None = None,
         max_attempts: int = 3,
         retry_backoff: float = 0.5,
+        dns_retry_total: float = 60.0,
     ) -> None:
         self.name = base_url
         self.base_url = base_url.rstrip("/")
@@ -60,6 +66,12 @@ class OpenAICompatProvider:
         self.extra_body = extra_body or {}
         self.max_attempts = max_attempts
         self.retry_backoff = retry_backoff
+        # WSL2's resolver proxy (10.255.255.254) can stall for 10+ seconds and
+        # return EAI_AGAIN before a hit; each failed attempt already pays that
+        # cost. Ride the failures out over a real window (~60s ~ 5 attempts)
+        # rather than the generic connect-failure attempt cap, so a flaky proxy
+        # hiccup doesn't kill a run.
+        self.dns_retry_total = dns_retry_total
 
     # ------------------------------------------------------------------ wire --
 
@@ -76,16 +88,43 @@ class OpenAICompatProvider:
         # Transient connect/DNS failures (e.g. WSL2's flaky resolver) surface
         # before any chunk; retry only then to avoid duplicating streamed text.
         produced = False
-        for attempt in range(self.max_attempts):
+        attempt = 0
+        dns_since: float | None = None
+        while True:
+            attempt += 1
             try:
                 for chunk in self._once(payload):
                     produced = True
                     yield chunk
                 return
             except _RetryableConnect as exc:
-                if produced or attempt == self.max_attempts - 1:
+                if produced:
                     raise RuntimeError(f"provider request failed: {exc}") from exc
-                time.sleep(self.retry_backoff * (attempt + 1))
+                if self._is_dns_again(exc):
+                    # EAI_AGAIN = *temporary* DNS failure; retry over a real
+                    # window instead of the generic attempt cap (which gives up
+                    # after ~1.5s) so a brief resolver hiccup doesn't kill a run.
+                    if dns_since is None:
+                        dns_since = time.monotonic()
+                    if time.monotonic() - dns_since >= self.dns_retry_total:
+                        raise RuntimeError(f"provider request failed: {exc}") from exc
+                elif attempt >= self.max_attempts:
+                    raise RuntimeError(f"provider request failed: {exc}") from exc
+                # Cap the sleep so a long DNS window doesn't back off too hard.
+                time.sleep(min(self.retry_backoff * attempt, _MAX_BACKOFF_S))
+
+    @staticmethod
+    def _is_dns_again(exc: Exception) -> bool:
+        """True when the transport failure is a temporary DNS error (EAI_AGAIN).
+
+        httpx wraps the underlying ``socket.gaierror`` deep in the cause chain.
+        """
+        cur: Exception | None = exc
+        while cur is not None:
+            if isinstance(cur, socket.gaierror) and cur.errno == socket.EAI_AGAIN:
+                return True
+            cur = cur.__cause__ or cur.__context__
+        return False
 
     def _build_payload(self, model: str, messages: list[Message], tools: list[dict] | None) -> dict[str, Any]:
         body: dict[str, Any] = {

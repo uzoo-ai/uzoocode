@@ -80,6 +80,7 @@ class AgentEnd:
     finish_reason: str = ""
     turns: int = 0
     total_usage: Usage = field(default_factory=Usage)
+    error: str = ""  # human-readable message when finish_reason == "error"
 
 
 AgentEvent = (

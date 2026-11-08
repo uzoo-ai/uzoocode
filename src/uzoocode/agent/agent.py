@@ -7,6 +7,7 @@ that drives the loop off the caller's thread and delivers events to a :class:`Si
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable
 
@@ -15,6 +16,8 @@ from uzoocode.ai.types import Message, Usage
 from uzoocode.agent import loop as _loop
 from uzoocode.agent.events import Sink
 from uzoocode.tools.base import ToolRegistry
+
+logger = logging.getLogger("uzoocode")
 
 
 class Agent:
@@ -80,9 +83,18 @@ class Agent:
                 initial_usage=initial_usage,
             )
             on_done(result)
-        except Exception:
-            # Surface fatal errors as an AgentEnd(error); consumer decides how to show.
+        except Exception as exc:
+            # Log the full failure (traceback) so the real cause is recoverable,
+            # then surface it as an AgentEnd(error) with a message the UI can show.
+            logger.exception("agent run failed")
             from uzoocode.agent.events import AgentEnd
 
-            sink.emit(AgentEnd(finish_reason="error", turns=0, total_usage=Usage()))
+            sink.emit(
+                AgentEnd(
+                    finish_reason="error",
+                    turns=0,
+                    total_usage=Usage(),
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            )
             on_done(([], Usage()))
