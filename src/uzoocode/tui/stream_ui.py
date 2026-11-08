@@ -188,6 +188,14 @@ class StreamUI:
         self._last_prompt: str | None = None
         self._last_status = ""
         self._last_scroll = 0
+        # Incremental fold cache: folded rows for the committed transcript
+        # lines. `_lines` only ever grows by append (never mutates in place),
+        # so each cached item stays valid forever; new lines are folded once at
+        # their append point instead of re-folding the whole transcript every
+        # frame. The live tail (thinking/answer/ac) is still folded fresh per
+        # frame. Reset by `_clear_transcript`.
+        self._committed_rows: list[str] = []
+        self._lines_committed = 0
 
     # ------------------------------------------------------------ runtime --
 
@@ -386,21 +394,72 @@ class StreamUI:
 
     # ------------------------------------------------ flow renderer (normal) -
 
-    def _body_terminal_rows(self, ansi: bool) -> list[str]:
-        """The transcript body as terminal rows (each <= console width). With
-        ``ansi=True`` they carry styling; plain otherwise. Used by the flow
-        renderer so the native scrollback gets real session content."""
-        body = self._compose_body()
+    def _fold_text_segments(self, segs: list[Text], width: int, ansi: bool) -> None:
+        for seg in segs:
+            wrapped = list(seg.wrap(self._console, width)) or [Text("")]
+            for wr in wrapped:
+                self._committed_rows.append(
+                    _ansi_row(wr, self._console) if ansi else wr.plain
+                )
+
+    def _commit_new_lines(self) -> None:
+        """Incrementally fold terminal rows for committed lines appended since
+        the last fold (only ``_new`` lines are wrapped — the whole transcript
+        is never re-folded). Each line contributes its own ``split("\\n")``
+        segments; the phantom trailing-empty from the boundary newline is a
+        caller-side concern, exactly as in full-body folding."""
+        if self._lines_committed == len(self._lines):
+            return
         width = max(1, self._console.width)
-        segs = list(body.split("\n"))
+        for line in self._lines[self._lines_committed:]:
+            self._fold_text_segments(list(line.split("\n")), width, True)
+            self._lines_committed += 1
+
+    def _live_tail_rows(self, width: int) -> list[str]:
+        """Folded rows for the live tail (thinking + answer + ac popup) that
+        changes every streaming frame. Only this tail is re-folded per frame."""
+        tail = Text()
+        if self._thinking:
+            tail.append("··· " + self._thinking, style="dim italic")
+        if self._answer:
+            if self._thinking:
+                tail.append("\n\n")
+            tail.append(self._answer)
+        if self._ac_items:
+            tail.append("\n")
+            for i, name in enumerate(self._ac_items):
+                cmd = next((c for c in _SLASH_COMMANDS if c["name"] == name), {})
+                desc = cmd.get("description", "")
+                text = f"/{name}  {desc}"
+                if i == self._ac_idx:
+                    tail.append("> " + text, style="reverse")
+                else:
+                    tail.append("  " + text)
+                tail.append("\n")
+        segs = tail.split("\n")
         if segs and not segs[-1].plain:
             segs.pop()
         rows: list[str] = []
         for seg in segs:
             wrapped = list(seg.wrap(self._console, width)) or [Text("")]
             for wr in wrapped:
-                row = _ansi_row(wr, self._console) if ansi else wr.plain
-                rows.append(row)
+                rows.append(_ansi_row(wr, self._console))
+        return rows
+
+    def _body_terminal_rows(self, ansi: bool) -> list[str]:
+        """The transcript body as terminal rows (each <= console width). With
+        ``ansi=True`` they carry styling; plain otherwise. Used by the flow
+        renderer so the native scrollback gets real session content.
+
+        Incremental: committed transcript lines are immutable after append, so
+        their folded rows are cached once and only newly-appended lines get
+        folded (`_commit_new_lines`); the live tail (thinking/answer/ac) that
+        changes each streaming frame is folded fresh. This keeps a streaming
+        re-render O(active tail) instead of O(entire transcript)."""
+        self._commit_new_lines()
+        width = max(1, self._console.width)
+        rows = list(self._committed_rows)
+        rows.extend(self._live_tail_rows(width))
         return rows
 
     def _flush_flow(self) -> None:
@@ -600,6 +659,8 @@ class StreamUI:
 
     def _clear_transcript(self) -> None:
         self._lines = []
+        self._committed_rows = []
+        self._lines_committed = 0
         self._thinking = ""
         self._answer = ""
         self._pending_t = ""
