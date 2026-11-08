@@ -111,6 +111,10 @@ class StreamUI:
         self._reveal_credit = 0.0
         self._title_done = False
         self._first_user_prompt = ""
+        # Interactive session picker (/resume menu).
+        self._picker: list | None = None
+        self._pick_idx = 0
+        self._force_full = False
         self._input_q: "queue.Queue[object]" = queue.Queue()
         self._input_mode = "none"
         self._termios_old = None
@@ -186,6 +190,8 @@ class StreamUI:
     # ------------------------------------------------------------- frame ---
 
     def _compose_body(self) -> Text:
+        if self._picker is not None:
+            return self._compose_picker()
         body = Text()
         for line in self._lines:
             body.append_text(line)
@@ -196,6 +202,21 @@ class StreamUI:
             if self._thinking:
                 body.append("\n\n")
             body.append(self._answer)
+        return body
+
+    def _compose_picker(self) -> Text:
+        """Modal session-picker body: the list with the current row highlighted."""
+        body = Text("· Сессии из этой папки (↑/↓ — выбрать, Enter — открыть, Esc — отмена)",
+                    style="dim")
+        body.append("\n")
+        for i, s in enumerate(self._picker or []):
+            title = s.title or "Без названия"
+            line = f"{i + 1}. {title} · {s.cwd} · {s.message_count} смс"
+            if i == self._pick_idx:
+                body.append("> " + line, style="reverse")
+            else:
+                body.append("  " + line)
+            body.append("\n")
         return body
 
     def _footer(self) -> Text:
@@ -339,7 +360,10 @@ class StreamUI:
         text += f"> {self._prompt}"
         if self._status:
             text += "\n" + self._status
-        if self._flow_started:
+        if self._force_full:
+            # Modal switch (picker open/close): redraw the whole visible screen.
+            file.write("\x1b[H\r\x1b[J")
+        elif self._flow_started:
             # Move up to the top row this update replaces. Replacing body tail:
             # old_tail body rows + footer (blank+prompt+status, footer_h rows).
             # Footer-only rewrite: footer_h-1 (status end -> first footer row).
@@ -355,6 +379,7 @@ class StreamUI:
         self._emitted_rows = rows
         self._emitted_footer = footer
         self._flow_started = True
+        self._force_full = False
 
     # ---------------------------------------------------------- commit -----
 
@@ -589,24 +614,46 @@ class StreamUI:
             if token == "ctrl_c":
                 self._quit = True
             elif token == "enter":
-                self.submit(self._prompt)
-                self._prompt = ""
-                self._dirty = True
+                if self._picker is not None:
+                    self._pick_select()
+                else:
+                    self.submit(self._prompt)
+                    self._prompt = ""
+                    self._dirty = True
             elif token == "backspace":
-                self._prompt = self._prompt[:-1]
-                self._dirty = True
+                if self._picker is not None:
+                    self._close_picker()
+                else:
+                    self._prompt = self._prompt[:-1]
+                    self._dirty = True
             elif token == "escape":
-                pass
+                if self._picker is not None:
+                    self._close_picker()
             elif isinstance(token, tuple) and token[0] == "key":
-                self._handle_key(token[1])
+                if self._picker is not None:
+                    self._pick_move(token[1])
+                else:
+                    self._handle_key(token[1])
             elif isinstance(token, tuple) and token[0] == "scroll":
                 self._scroll = max(0, self._scroll + token[1])
                 self._dirty = True
             elif isinstance(token, tuple) and token[0] == "char":
-                # `_read_char` yields a decoded `str` (ASCII or full UTF-8), so
-                # non-Latin input (Cyrillic, etc.) lands in the prompt.
-                self._prompt += token[1]
+                ch = token[1]
+                if ch == "\t":
+                    self._autocomplete()
+                else:
+                    self._prompt += ch
+                    self._dirty = True
+
+    def _autocomplete(self) -> None:
+        """Tab: complete a leading '/' command prefix (e.g. '/r' -> '/resume ')."""
+        if not self._prompt.startswith("/"):
+            return
+        for cmd in ("/resume",):
+            if cmd.startswith(self._prompt) and not self._prompt == cmd:
+                self._prompt = cmd + " "
                 self._dirty = True
+                return
 
     def _handle_key(self, seq: bytes) -> None:
         if seq == b"[A":  # Up
@@ -655,7 +702,7 @@ class StreamUI:
             if rest:
                 self._do_resume(rest)
             else:
-                self._open_resume_list()
+                self._open_picker()
             return
 
         self._ensure_runtime()
@@ -682,7 +729,7 @@ class StreamUI:
             initial_usage=self._cum_usage,
         )
 
-    def _open_resume_list(self) -> None:
+    def _open_picker(self) -> None:
         if self._store is None:
             self._append_line("· нет хранилища сессий (запусти с --db)", "dim")
             return
@@ -692,10 +739,43 @@ class StreamUI:
         if not sessions:
             self._append_line("· нет сессий в базе для этого каталога", "dim")
             return
-        for i, s in enumerate(sessions, start=1):
-            title = s.title or "Без названия"
-            self._append_line(f"{i}. {title} · {s.cwd} · {s.message_count} смс", "white")
-        self._append_line("набери /resume <i>", "dim")
+        self._picker = sessions
+        self._pick_idx = 0
+        self._prompt = ""
+        self._force_full = True
+        self._dirty = True
+
+    def _close_picker(self) -> None:
+        self._picker = None
+        self._force_full = True
+        self._dirty = True
+
+    def _pick_move(self, seq: bytes) -> None:
+        if not self._picker:
+            return
+        n = len(self._picker)
+        if seq == b"[A":
+            self._pick_idx = max(0, self._pick_idx - 1)
+        elif seq == b"[B":
+            self._pick_idx = min(n - 1, self._pick_idx + 1)
+        elif seq == b"[5~":
+            self._pick_idx = max(0, self._pick_idx - 10)
+        elif seq == b"[6~":
+            self._pick_idx = min(n - 1, self._pick_idx + 10)
+        elif seq in (b"[H", b"[1~", b"OH"):
+            self._pick_idx = 0
+        elif seq in (b"[F", b"[4~", b"OF"):
+            self._pick_idx = n - 1
+        else:
+            return
+        self._dirty = True
+
+    def _pick_select(self) -> None:
+        picker = self._picker or []
+        sid = picker[self._pick_idx].id if picker else None
+        self._close_picker()
+        if sid is not None:
+            self._do_resume(sid)
 
     def _do_resume(self, arg: str) -> None:
         if self._store is None:
