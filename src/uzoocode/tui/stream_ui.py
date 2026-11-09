@@ -150,6 +150,9 @@ class StreamUI:
         self._awaiting = None
         # Dry-run diff text for the pending approval (edit/write); modal shows it.
         self._approval_preview: str | None = None
+        # Follow-up comment typed while an approval is pending; Enter submits it
+        # as a deny-with-reason (delivered to the model via the tool result).
+        self._approval_comment = ""
         self._session_id: str | None = None
         self._base_messages: list | None = None
         self._cum_usage = Usage()
@@ -339,10 +342,15 @@ class StreamUI:
         req = self._awaiting
         body = Text(style="bold")
         tool = req.name if req is not None else "tool"
-        body.append(f"· {tool}: предпросмотр изменений · Enter = применить, Esc = отклонить")
+        body.append(
+            f"· {tool}: предпросмотр изменений · "
+            "Enter=применить · Esc=отклонить · текст+Enter=отклонить с комм."
+        )
         body.append("\n\n")
         if self._approval_preview:
             body.append_text(self._diff_text(self._approval_preview))
+        if self._approval_comment:
+            body.append("\n> " + self._approval_comment, style="bold blue")
         return body
 
     @staticmethod
@@ -383,10 +391,23 @@ class StreamUI:
         unbroken words and would overcount at wrap boundaries."""
         width = max(1, self._console.width)
         rows = 1  # blank separator row
-        rows += max(1, -(-cell_len(f"> {self._prompt}") // width))
+        rows += self._line_rows(self._prompt, "> ")
         if self._status:
-            rows += max(1, -(-cell_len(self._status) // width))
+            rows += self._line_rows(self._status, "")
         return rows
+
+    def _line_rows(self, text: str, prefix: str = "") -> int:
+        """Terminal rows ``text`` occupies when written (``prefix`` on line 0).
+
+        Handles literal newlines (multiline paste/comment) in addition to
+        cell-width wrapping, ``ceil(cell_len/width)`` per logical line."""
+        width = max(1, self._console.width)
+        lines = text.split("\n")
+        n = 0
+        for i, ln in enumerate(lines):
+            full = (prefix + ln) if i == 0 else ln
+            n += max(1, -(-cell_len(full) // width))
+        return n
 
     def compose(self, height: int | None = None) -> Text:
         """The single frame: committed lines + live thinking/answer + blank +
@@ -865,6 +886,14 @@ class StreamUI:
             termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
         except (OSError, ValueError):
             pass
+        # Bracketed paste: the terminal wraps pasted text in \x1b[200~...\x1b[201~,
+        # so multi-line pastes reach the prompt as literal text instead of each
+        # newline triggering a send.
+        try:
+            sys.stdout.write("\x1b[?2004h")
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            pass
         th = threading.Thread(target=self._input_reader, args=(fd,), daemon=True)
         th.start()
         return th
@@ -928,12 +957,55 @@ class StreamUI:
                 if c == b"~":
                     d = _os.read(fd, 1)
                     return ("key", b"[" + c + d) if d else "escape"
+                if c in b"0123456789":
+                    # Numeric CSI (e.g. [1~ [5~ [200~ [201~). Bracketed paste
+                    # uses 200~/201~; read until the closing '~'.
+                    digits = c
+                    while True:
+                        cc = _os.read(fd, 1)
+                        if not cc:
+                            return "escape"
+                        if cc in b"0123456789":
+                            digits += cc
+                            continue
+                        if cc == b"~":
+                            if digits == b"200":
+                                return self._read_paste(fd)
+                            if digits == b"201":
+                                return "escape"  # stray paste-end; ignore
+                            return ("key", b"[" + digits + b"~")
+                        return ("key", b"[" + digits + cc)
                 return ("key", b"[" + c)
             if nxt == b"O":
                 c = _os.read(fd, 1)
                 return ("key", b"O" + c) if c else "escape"
             return "escape"
         return self._read_char(fd, first)
+
+    def _read_paste(self, fd: int):
+        """Read a bracketed-paste payload (already past the \\x1b[200~ prefix)
+        until the \\x1b[201~ terminator; return a ('paste', text) token."""
+        import os as _os
+
+        end = b"\x1b[201~"
+        buf = b""
+        raw = b""
+        while True:
+            ch = _os.read(fd, 1)
+            if not ch:
+                break
+            buf += ch
+            idx = buf.find(end)
+            if idx >= 0:
+                raw += buf[:idx]
+                break
+            if buf.endswith(b"\r\n"):  # keep the accumulator bounded
+                raw += buf[:-2]
+                buf = b""
+        if buf:  # unterminated leftover
+            raw += buf
+        text = raw.decode("utf-8", "replace")
+        return ("paste", text.replace("\r\n", "\n").replace("\r", "\n"))
 
     @staticmethod
     def _read_char(fd: int, first: bytes):
@@ -971,10 +1043,29 @@ class StreamUI:
             if token == "ctrl_c":
                 self._quit = True
             elif self._awaiting is not None:
-                decision = self._decode_approval(token)
-                if decision is not None:
-                    self._policy.gate.resolve(self._awaiting, decision)
-                    self._approval_done()
+                if token == "enter":
+                    if self._approval_comment.strip():
+                        self._submit_approval_comment()
+                    else:
+                        self._resolve_approval(True)
+                elif token == "escape":
+                    self._approval_comment = ""
+                    self._resolve_approval(False)
+                elif token == "backspace":
+                    self._approval_comment = self._approval_comment[:-1]
+                    self._update_approval_status()
+                elif isinstance(token, tuple) and token[0] == "paste":
+                    self._approval_comment += token[1]
+                    self._update_approval_status()
+                elif isinstance(token, tuple) and token[0] == "char":
+                    ch = token[1]
+                    if ch in ("y", "Y", "д", "Д"):
+                        self._resolve_approval(True)
+                    elif ch in ("n", "N", "н", "Н"):
+                        self._resolve_approval(False)
+                    else:
+                        self._approval_comment += ch
+                        self._update_approval_status()
             elif token == "enter":
                 if self._picker is not None:
                     self._pick_select()
@@ -1014,6 +1105,10 @@ class StreamUI:
             elif isinstance(token, tuple) and token[0] == "scroll":
                 self._scroll = max(0, self._scroll + token[1])
                 self._dirty = True
+            elif isinstance(token, tuple) and token[0] == "paste":
+                self._prompt += token[1]
+                self._update_ac()
+                self._dirty = True
             elif isinstance(token, tuple) and token[0] == "char":
                 ch = token[1]
                 if ch == "\t":
@@ -1023,23 +1118,40 @@ class StreamUI:
                     self._update_ac()
                     self._dirty = True
 
-    def _decode_approval(self, token) -> bool | None:
-        """Map an input token to an approve/deny decision, or None if irrelevant."""
-        if token == "enter":
-            return True
-        if token == "escape":
-            return False
-        if isinstance(token, tuple) and token[0] == "char":
-            ch = token[1]
-            if ch in ("y", "Y", "д", "Д"):
-                return True
-            if ch in ("n", "N", "н", "Н"):
-                return False
-        return None
+    def _resolve_approval(self, allowed: bool, comment: str = "") -> None:
+        if self._awaiting is not None:
+            self._policy.gate.resolve(self._awaiting, allowed, comment)
+        self._approval_done()
+
+    def _submit_approval_comment(self) -> None:
+        """Deny the pending tool with a typed follow-up comment as the reason."""
+        comment = self._approval_comment
+        self._approval_comment = ""
+        self._resolve_approval(False, comment)
+
+    def _update_approval_status(self) -> None:
+        """Repaint the pending-approval status, showing the typed comment."""
+        if self._awaiting is None:
+            return
+        if self._approval_preview is not None:
+            # edit/write: the modal body carries the diff + comment; status idle.
+            self._dirty = True
+            return
+        req = self._awaiting
+        desc = format_tool_call(req.name, req.args)
+        if len(desc) > 60:
+            desc = desc[:60] + "…"
+        self._status = (
+            f"approve {req.name} {desc}? [Enter=да | Esc=нет | текст=отказ+комм.]"
+        )
+        if self._approval_comment:
+            self._status += f"\n> {self._approval_comment}"
+        self._dirty = True
 
     def _approval_done(self) -> None:
         self._awaiting = None
         self._approval_preview = None
+        self._approval_comment = ""
         self._status = ""
         self._force_full = True  # swap the diff modal back to the transcript
         self._dirty = True
@@ -1141,6 +1253,11 @@ class StreamUI:
             self.submit(val.rstrip("\n"))
 
     def _restore_input(self) -> None:
+        try:
+            sys.stdout.write("\x1b[?2004l")
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            pass
         if self._input_mode == "raw" and self._termios_old is not None:
             try:
                 import termios
@@ -1395,18 +1512,16 @@ class StreamUI:
                 )
                 if req is not None and req is not self._awaiting:
                     self._awaiting = req
+                    self._approval_comment = ""
                     if req.preview:
-                        # edit/write: show the dry-run diff as a modal; its own
-                        # header carries the Enter=apply / Esc=deny prompt, so the
-                        # status line stays empty. Full redraw swaps the screen.
+                        # edit/write: show the dry-run diff as a modal whose
+                        # header carries the Enter=apply / Esc=deny / text=deny+
+                        # comment prompt; the status line stays empty.
                         self._approval_preview = req.preview
                         self._status = ""
                         self._force_full = True
                     else:
-                        args_repr = format_tool_call(req.name, req.args)
-                        if len(args_repr) > 60:
-                            args_repr = args_repr[:60] + "…"
-                        self._status = f"approve {req.name} {args_repr}? [Enter=да / Esc=нет]"
+                        self._update_approval_status()
                     self._dirty = True
                 self._process_input()
                 self._flush_flow()

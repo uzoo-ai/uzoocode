@@ -79,8 +79,14 @@ def _exec_tool_call(
                                 )
                             except Exception:
                                 preview = None
-                        if not gate.request(call.name, call.arguments or {}, preview=preview):
-                            result = ToolResult("denied by user", is_error=True)
+                        outcome = gate.request(
+                            call.name, call.arguments or {}, preview=preview
+                        )
+                        if not outcome.approved:
+                            msg = "denied by user"
+                            if outcome.comment:
+                                msg += f": {outcome.comment}"
+                            result = ToolResult(msg, is_error=True)
                             blocked = True
             if not blocked:
                 try:

@@ -9,6 +9,20 @@ each frame. No TUI import here, so this module stays decoupled.
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass
+
+
+@dataclass
+class ApprovalDecision:
+    """Result of a user's approval: whether to run and an optional reason.
+
+    A denial can carry a free-text ``comment`` (typed by the user) explaining
+    why; ``_exec_tool_call`` surfaces it in the tool result so the model sees
+    it as follow-up feedback.
+    """
+
+    approved: bool
+    comment: str = ""
 
 
 class ApprovalRequest:
@@ -20,15 +34,15 @@ class ApprovalRequest:
         # Optional dry-run diff (edit/write) shown to the user before deciding.
         self.preview = preview
         self._event = threading.Event()
-        self._allowed = False
+        self._decision = ApprovalDecision(approved=False)
 
-    def wait(self) -> bool:
+    def wait(self) -> ApprovalDecision:
         """Block the calling (worker) thread until resolved; returns decision."""
         self._event.wait()
-        return self._allowed
+        return self._decision
 
-    def resolve(self, allowed: bool) -> None:
-        self._allowed = allowed
+    def resolve(self, approved: bool, comment: str = "") -> None:
+        self._decision = ApprovalDecision(approved=approved, comment=comment)
         self._event.set()
 
 
@@ -39,7 +53,9 @@ class ApprovalGate:
         self._lock = threading.RLock()
         self._pending: list[ApprovalRequest] = []
 
-    def request(self, name: str, args: dict, preview: str | None = None) -> bool:
+    def request(
+        self, name: str, args: dict, preview: str | None = None
+    ) -> ApprovalDecision:
         """Enqueue a request and block until the user decides. Returns decision."""
         req = ApprovalRequest(name, args, preview)
         with self._lock:
@@ -51,9 +67,11 @@ class ApprovalGate:
         with self._lock:
             return self._pending[0] if self._pending else None
 
-    def resolve(self, req: ApprovalRequest, allowed: bool) -> None:
+    def resolve(
+        self, req: ApprovalRequest, approved: bool, comment: str = ""
+    ) -> None:
         """Answer a request: unblock its worker thread and drop it from the queue."""
         with self._lock:
             if req in self._pending:
                 self._pending.remove(req)
-        req.resolve(allowed)
+        req.resolve(approved, comment)
