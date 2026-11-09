@@ -63,18 +63,43 @@ class EditTool(Tool):
 
         metadata: dict[str, Any] = {}
         if new_text != text:
-            diff = "".join(
-                difflib.unified_diff(
-                    text.splitlines(keepends=True),
-                    new_text.splitlines(keepends=True),
-                    fromfile="a/" + path,
-                    tofile="b/" + path,
-                    n=2,
-                )
-            )
-            metadata["diff"] = diff
+            metadata["diff"] = self._make_diff(path, text, new_text)
 
         return ToolResult(
             f"replaced {count if replace_all else 1} occurrence(s) in {full}",
             metadata=metadata,
+        )
+
+    def preview(self, args: dict[str, Any]) -> str | None:
+        """Dry-run unified diff of the would-be edit (no file change).
+
+        Returns None when the old text is absent/empty, the file cannot be read,
+        or the replacement would not change the content (so no diff to show)."""
+        path = args.get("path", "")
+        old = args.get("old", "")
+        new = args.get("new", "")
+        replace_all = bool(args.get("replace_all", False))
+        full = os.path.join(self.cwd, path)
+        if not old:
+            return None
+        try:
+            with open(full, "r", encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError:
+            return None
+        new_text = text.replace(old, new) if replace_all else text.replace(old, new, 1)
+        if new_text == text:
+            return None
+        return self._make_diff(path, text, new_text)
+
+    @staticmethod
+    def _make_diff(path: str, old_text: str, new_text: str) -> str:
+        return "".join(
+            difflib.unified_diff(
+                old_text.splitlines(keepends=True),
+                new_text.splitlines(keepends=True),
+                fromfile="a/" + path,
+                tofile="b/" + path,
+                n=2,
+            )
         )

@@ -26,6 +26,8 @@ class Config:
     # vLLM/OpenAI-compatible extensions passed through to the request body.
     extra_body: dict = field(default_factory=dict)
     extra_headers: dict = field(default_factory=dict)
+    # Tool policy guardrails (see uzoocode/policy.py). Reserved key.
+    tools: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: str | None = None) -> "Config":
@@ -46,6 +48,7 @@ class Config:
         # Extra passthrough keys are kept separately.
         cfg.extra_body = data.get("extra_body", {})
         cfg.extra_headers = data.get("extra_headers", {})
+        cfg.tools = data.get("tools", {}) or {}
         # env overrides
         cfg.api_key = cfg.api_key or os.environ.get("UZOOCODE_API_KEY")
         cfg.base_url = cfg.base_url or os.environ.get("UZOOCODE_BASE_URL", "")

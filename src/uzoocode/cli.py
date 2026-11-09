@@ -10,11 +10,12 @@ from uzoocode.ai.models import Models
 from uzoocode.ai.openai_compat import OpenAICompatProvider
 from uzoocode.agent.agent import Agent
 from uzoocode.config import Config
+from uzoocode.policy import load_tool_policy
 from uzoocode.print_mode import run_print
 from uzoocode.tools import create_coding_registry
 
 
-def build_agent(cfg: Config) -> Agent:
+def build_agent(cfg: Config, policy=None) -> Agent:
     provider = OpenAICompatProvider(
         base_url=cfg.base_url,
         api_key=cfg.api_key,
@@ -25,7 +26,7 @@ def build_agent(cfg: Config) -> Agent:
     )
     models = Models(provider, default_model=cfg.model, context_window=cfg.context_window)
     registry = create_coding_registry(cfg.cwd)
-    return Agent(models, registry, system_prompt=cfg.system_prompt)
+    return Agent(models, registry, system_prompt=cfg.system_prompt, policy=policy)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -69,13 +70,14 @@ def main(argv: list[str] | None = None) -> int:
 
     store = SessionStore(args.db or default_db_path())
 
-    agent_factory = lambda: build_agent(cfg)
+    policy = load_tool_policy(cfg, cfg.cwd)
+    agent_factory = lambda: build_agent(cfg, policy)
 
     # Default to the TUI when interactive terminal and no one-shot prompt given.
     if args.interactive or (not args.prompt and sys.stdin.isatty()):
         from uzoocode.tui import run_tui
 
-        run_tui(agent_factory, store=store, cwd=cfg.cwd, resume=args.resume)
+        run_tui(agent_factory, store=store, cwd=cfg.cwd, resume=args.resume, policy=policy)
         return 0
 
     prompt = args.prompt or (sys.stdin.read() if not sys.stdin.isatty() else "")

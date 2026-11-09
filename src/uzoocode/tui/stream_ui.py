@@ -30,6 +30,7 @@ from rich.segment import Segments
 from rich.text import Text
 
 from uzoocode.agent.agent import Agent
+from uzoocode.approval import ApprovalGate
 from uzoocode.agent.events import (
     AgentEnd,
     AgentStart,
@@ -61,6 +62,7 @@ _MAX_BACKLOG = 600
 # Slash commands available to the command autocomplete popup.
 _SLASH_COMMANDS = [
     {"name": "resume", "description": "продолжить сессию", "argumentHint": "<номер|id>"},
+    {"name": "allow", "description": "разрешения на инструменты"},
     {"name": "exit", "description": "завершить приложение"},
 ]
 
@@ -132,12 +134,20 @@ class StreamUI:
         cwd: str = "",
         resume: bool = False,
         console: Console | None = None,
+        policy=None,
     ) -> None:
         self._agent_factory = agent_factory
         self._store = store
         self._cwd = cwd
         self._resume = resume
         self._console = console or _build_console()
+        self._policy = policy
+        if policy is not None and policy.gate is None:
+            policy.gate = ApprovalGate()
+        # Oldest pending approval request awaiting a user decision (approve/deny).
+        self._awaiting = None
+        # Dry-run diff text for the pending approval (edit/write); modal shows it.
+        self._approval_preview: str | None = None
         self._session_id: str | None = None
         self._base_messages: list | None = None
         self._cum_usage = Usage()
@@ -167,8 +177,9 @@ class StreamUI:
         self._reveal_credit = 0.0
         self._title_done = False
         self._first_user_prompt = ""
-        # Interactive session picker (/resume menu).
+        # Interactive session picker (/resume menu) and /allow preset picker.
         self._picker: list | None = None
+        self._pick_kind: str = "sessions"  # "sessions" | "presets"
         self._pick_idx = 0
         self._force_full = False
         # Slash-command autocomplete popup (pi-style).
@@ -259,6 +270,8 @@ class StreamUI:
     def _compose_body(self) -> Text:
         if self._picker is not None:
             return self._compose_picker()
+        if self._awaiting is not None and self._approval_preview is not None:
+            return self._compose_approval()
         body = Text()
         for line in self._lines:
             body.append_text(line)
@@ -283,7 +296,26 @@ class StreamUI:
         return body
 
     def _compose_picker(self) -> Text:
-        """Modal session-picker body: the list with the current row highlighted."""
+        """Modal picker body (sessions or /allow presets) with the row highlighted."""
+        if self._pick_kind == "presets":
+            labels = {
+                "all": "all — все инструменты разрешены",
+                "this_folder": "this folder — только в этой папке",
+                "require_approval": "require approval — спрашивать на каждый вызов",
+            }
+            body = Text(
+                "· Разрешения (↑/↓ — выбрать, Enter — применить+сохранить, Esc — отмена)",
+                style="dim",
+            )
+            body.append("\n")
+            for i, name in enumerate(self._picker or []):
+                line = labels.get(name, name)
+                if i == self._pick_idx:
+                    body.append("> " + line, style="reverse")
+                else:
+                    body.append("  " + line)
+                body.append("\n")
+            return body
         body = Text("· Сессии из этой папки (↑/↓ — выбрать, Enter — открыть, Esc — отмена)",
                     style="dim")
         body.append("\n")
@@ -296,6 +328,37 @@ class StreamUI:
                 body.append("  " + line)
             body.append("\n")
         return body
+
+    def _compose_approval(self) -> Text:
+        """Modal body while an edit/write approval with a diff is pending."""
+        req = self._awaiting
+        body = Text(style="bold")
+        tool = req.name if req is not None else "tool"
+        body.append(f"· {tool}: предпросмотр изменений · Enter = применить, Esc = отклонить")
+        body.append("\n\n")
+        if self._approval_preview:
+            body.append_text(self._diff_text(self._approval_preview))
+        return body
+
+    @staticmethod
+    def _diff_text(diff: str) -> Text:
+        """A unified diff colored like the committed transcript (reuses _append_diff's map)."""
+        t = Text()
+        for line in diff.splitlines():
+            if line.startswith("--- ") or line.startswith("+++ "):
+                continue
+            if line.startswith("@@"):
+                style = "cyan"
+            elif line.startswith("+"):
+                style = "green"
+            elif line.startswith("-"):
+                style = "red"
+            elif line.startswith(" "):
+                style = "dim"
+            else:
+                style = ""
+            t.append(line + "\n", style=style)
+        return t
 
     def _footer(self) -> Text:
         f = Text()
@@ -458,6 +521,8 @@ class StreamUI:
         re-render O(active tail) instead of O(entire transcript)."""
         if self._picker is not None:
             return self._picker_rows()
+        if self._awaiting is not None and self._approval_preview is not None:
+            return self._approval_rows()
         self._commit_new_lines()
         width = max(1, self._console.width)
         rows = list(self._committed_rows)
@@ -473,7 +538,12 @@ class StreamUI:
 
     def _picker_rows(self) -> list[str]:
         """Full refresh rows for the modal session picker (open/close forces a
-        full redraw, so no committed-line caching applies)."""
+        full redraw, so no committed-line caching applies).
+
+        A long session list is windowed to the terminal height so the modal fits
+        on screen: overflowing the viewport would native-scroll and corrupt the
+        flow renderer's cursor arithmetic, duplicating rows during arrow
+        navigation."""
         picker = self._compose_picker()
         width = max(1, self._console.width)
         segs = picker.split("\n")
@@ -484,6 +554,52 @@ class StreamUI:
             wrapped = list(seg.wrap(self._console, width)) or [Text("")]
             for wr in wrapped:
                 rows.append(_ansi_row(wr, self._console))
+        height = self._console.height
+        if height and len(rows) > height - 3:
+            rows = self._window_picker_rows(rows, height - 3)
+        return rows
+
+    def _window_picker_rows(self, rows: list[str], capacity: int) -> list[str]:
+        """Keep the picker header plus a scrollable window of items in ``capacity``.
+
+        Up/down hint rows appear when items are scrolled; the selected row stays
+        in the window, centered when possible."""
+        header = rows[0]
+        items = rows[1:]
+        n_items = len(items)
+        avail = capacity - 1  # header occupies one row
+        if n_items <= avail or capacity < 2:
+            return [header] + items
+        avail = max(1, avail - 2)  # reserve rows for up/down hints
+        start = min(n_items - avail, max(0, self._pick_idx - avail // 2))
+        window = items[start:start + avail]
+        out = [header]
+        if start > 0:
+            out.append(f"  … ещё {start} вверх")
+        out.extend(window)
+        if start + len(window) < n_items:
+            out.append(f"  … ещё {n_items - start - len(window)} вниз")
+        return out
+
+    def _approval_rows(self) -> list[str]:
+        """Fold the approval diff modal to terminal rows, windowed to the viewport.
+
+        Like the picker, the modal must fit on screen so the flow renderer's
+        in-place redraw stays aligned (no native-scroll duplication)."""
+        widget = self._compose_approval()
+        width = max(1, self._console.width)
+        segs = widget.split("\n")
+        if segs and not segs[-1].plain:
+            segs.pop()
+        rows: list[str] = []
+        for seg in segs:
+            wrapped = list(seg.wrap(self._console, width)) or [Text("")]
+            for wr in wrapped:
+                rows.append(_ansi_row(wr, self._console))
+        height = self._console.height
+        if height and len(rows) > height - 3:
+            cut = max(1, height - 4)
+            rows = rows[:cut] + [f"  … ещё {len(rows) - cut} строк ниже"]
         return rows
 
     def _flush_flow(self) -> None:
@@ -600,6 +716,10 @@ class StreamUI:
         self._dirty = True
 
     def _set_status(self, model: str | None = None, tokens: int | None = None) -> None:
+        # While an approval is awaiting a decision, the approve/deny prompt owns
+        # the status line — don't let event-driven model/usage updates clobber it.
+        if self._awaiting is not None:
+            return
         bits = ""
         if model:
             bits += model
@@ -825,6 +945,11 @@ class StreamUI:
                 return
             if token == "ctrl_c":
                 self._quit = True
+            elif self._awaiting is not None:
+                decision = self._decode_approval(token)
+                if decision is not None:
+                    self._policy.gate.resolve(self._awaiting, decision)
+                    self._approval_done()
             elif token == "enter":
                 if self._picker is not None:
                     self._pick_select()
@@ -872,6 +997,27 @@ class StreamUI:
                     self._prompt += ch
                     self._update_ac()
                     self._dirty = True
+
+    def _decode_approval(self, token) -> bool | None:
+        """Map an input token to an approve/deny decision, or None if irrelevant."""
+        if token == "enter":
+            return True
+        if token == "escape":
+            return False
+        if isinstance(token, tuple) and token[0] == "char":
+            ch = token[1]
+            if ch in ("y", "Y", "д", "Д"):
+                return True
+            if ch in ("n", "N", "н", "Н"):
+                return False
+        return None
+
+    def _approval_done(self) -> None:
+        self._awaiting = None
+        self._approval_preview = None
+        self._status = ""
+        self._force_full = True  # swap the diff modal back to the transcript
+        self._dirty = True
 
     def _update_ac(self) -> None:
         """Recompute the slash-command suggestion list for the current prompt."""
@@ -939,7 +1085,7 @@ class StreamUI:
             return
         if not self._prompt.startswith("/"):
             return
-        for cmd in ("/resume",):
+        for cmd in ("/resume", "/allow"):
             if cmd.startswith(self._prompt) and not self._prompt == cmd:
                 self._prompt = cmd + " "
                 self._dirty = True
@@ -989,6 +1135,9 @@ class StreamUI:
         if prompt.startswith("/exit"):
             self._quit = True
             return
+        if prompt.startswith("/allow"):
+            self._open_allow_picker()
+            return
         if prompt.startswith("/resume"):
             rest = prompt[len("/resume"):].strip()
             if rest:
@@ -1035,7 +1184,27 @@ class StreamUI:
             self._append_line("· нет сессий в базе для этого каталога", "dim")
             return
         self._picker = sessions
+        self._pick_kind = "sessions"
         self._pick_idx = 0
+        self._prompt = ""
+        self._force_full = True
+        self._dirty = True
+
+    def _open_allow_picker(self) -> None:
+        """Open the /allow preset picker (mode highlight; Enter applies+persists)."""
+        if self._policy is None:
+            self._append_line("· политика инструментов недоступна", "dim")
+            return
+        from uzoocode.policy import PRESETS
+
+        presets = list(PRESETS)
+        try:
+            cur = presets.index(self._policy.mode)
+        except ValueError:
+            cur = 0
+        self._picker = presets
+        self._pick_kind = "presets"
+        self._pick_idx = cur
         self._prompt = ""
         self._force_full = True
         self._dirty = True
@@ -1067,6 +1236,20 @@ class StreamUI:
 
     def _pick_select(self) -> None:
         picker = self._picker or []
+        if self._pick_kind == "presets" and picker:
+            from pathlib import Path
+            from uzoocode.policy import FOLDER_CONFIG_NAME, write_policy_file
+
+            chosen = picker[self._pick_idx]
+            self._policy.mode = chosen
+            cfg_path = Path(self._policy.root) / FOLDER_CONFIG_NAME
+            try:
+                write_policy_file(cfg_path, chosen)
+            except OSError as exc:
+                self._append_line(f"· не удалось записать конфиг: {exc}", "dim")
+            self._close_picker()
+            self._append_line(f"tools: {chosen}", "bold")
+            return
         sid = picker[self._pick_idx].id if picker else None
         self._close_picker()
         if sid is not None:
@@ -1180,6 +1363,26 @@ class StreamUI:
         try:
             while not self._quit:
                 tick_start = time.monotonic()
+                req = (
+                    self._policy.gate.pending()
+                    if self._policy is not None and self._policy.gate is not None
+                    else None
+                )
+                if req is not None and req is not self._awaiting:
+                    self._awaiting = req
+                    if req.preview:
+                        # edit/write: show the dry-run diff as a modal; its own
+                        # header carries the Enter=apply / Esc=deny prompt, so the
+                        # status line stays empty. Full redraw swaps the screen.
+                        self._approval_preview = req.preview
+                        self._status = ""
+                        self._force_full = True
+                    else:
+                        args_repr = repr(req.args)
+                        if len(args_repr) > 60:
+                            args_repr = args_repr[:60] + "…"
+                        self._status = f"approve {req.name} {args_repr}? [Enter=да / Esc=нет]"
+                    self._dirty = True
                 self._process_input()
                 self._flush_flow()
                 elapsed = time.monotonic() - tick_start
@@ -1204,5 +1407,8 @@ def run_tui(
     store=None,
     cwd: str = "",
     resume: bool = False,
+    policy=None,
 ) -> None:
-    asyncio.run(StreamUI(agent_factory, store=store, cwd=cwd, resume=resume).run())
+    asyncio.run(
+        StreamUI(agent_factory, store=store, cwd=cwd, resume=resume, policy=policy).run()
+    )

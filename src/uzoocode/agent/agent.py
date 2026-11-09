@@ -29,12 +29,14 @@ class Agent:
         system_prompt: str = "",
         turn_limit: int = _loop.DEFAULT_TURN_LIMIT,
         max_concurrency: int = _loop.DEFAULT_MAX_CONCURRENCY,
+        policy=None,
     ) -> None:
         self.models = models
         self.registry = registry
         self.system_prompt = system_prompt
         self.turn_limit = turn_limit
         self.max_concurrency = max_concurrency
+        self.policy = policy
 
     def run(
         self,
@@ -55,6 +57,7 @@ class Agent:
             max_concurrency=self.max_concurrency,
             initial_messages=initial_messages,
             initial_usage=initial_usage,
+            policy=self.policy,
         )
 
     def run_in_background(

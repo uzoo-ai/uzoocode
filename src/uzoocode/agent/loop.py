@@ -33,8 +33,16 @@ DEFAULT_TURN_LIMIT = 25
 DEFAULT_MAX_CONCURRENCY = 8
 
 
-def _exec_tool_call(call: ToolCall, registry: ToolRegistry, sink: Sink) -> Message:
-    """Run one tool call in a worker thread and emit its lifecycle events."""
+def _exec_tool_call(
+    call: ToolCall, registry: ToolRegistry, sink: Sink, policy=None
+) -> Message:
+    """Run one tool call in a worker thread and emit its lifecycle events.
+
+    ``policy`` (optional :class:`uzoocode.policy.ToolPolicy`) is consulted before
+    execution: a ``deny`` decision short-circuits, ``ask`` blocks the worker
+    thread on the policy's :class:`~uzoocode.approval.ApprovalGate` until the TUI
+    resolves approve/deny (fail-closed when no gate is attached).
+    """
     sink.emit(ToolExecutionStart(call.id, call.name, call.arguments))
     started = time.perf_counter()
 
@@ -45,10 +53,40 @@ def _exec_tool_call(call: ToolCall, registry: ToolRegistry, sink: Sink) -> Messa
         if tool is None:
             result = ToolResult(f"unknown tool: {call.name}", is_error=True)
         else:
-            try:
-                result = tool.execute(call.arguments)
-            except Exception as exc:  # tool impl errors surface as results, not crashes
-                result = ToolResult(f"{type(exc).__name__}: {exc}", is_error=True)
+            blocked = False
+            if policy is not None:
+                decision = policy.decide(tool, call.arguments if isinstance(call.arguments, dict) else {})
+                if decision == "deny":
+                    result = ToolResult("blocked by tool policy", is_error=True)
+                    blocked = True
+                elif decision == "ask":
+                    gate = policy.gate
+                    if gate is None:
+                        result = ToolResult(
+                            "requires approval (not available in non-interactive mode)",
+                            is_error=True,
+                        )
+                        blocked = True
+                    else:
+                        # Dry-run diff (edit/write) surfaced to the user before
+                        # they decide; benign on failure (falls back to args-only).
+                        preview = None
+                        preview_fn = getattr(tool, "preview", None)
+                        if preview_fn is not None:
+                            try:
+                                preview = preview_fn(
+                                    call.arguments if isinstance(call.arguments, dict) else {}
+                                )
+                            except Exception:
+                                preview = None
+                        if not gate.request(call.name, call.arguments or {}, preview=preview):
+                            result = ToolResult("denied by user", is_error=True)
+                            blocked = True
+            if not blocked:
+                try:
+                    result = tool.execute(call.arguments)
+                except Exception as exc:  # tool impl errors surface as results, not crashes
+                    result = ToolResult(f"{type(exc).__name__}: {exc}", is_error=True)
 
     sink.emit(
         ToolExecutionEnd(
@@ -73,6 +111,7 @@ def run_agent_loop(
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
     initial_messages: list[Message] | None = None,
     initial_usage: Usage | None = None,
+    policy=None,
 ) -> tuple[list[Message], Usage]:
     """Run the loop to completion. Returns the full transcript and total usage.
 
@@ -142,7 +181,9 @@ def run_agent_loop(
         # --- execute tool calls in parallel ---
         with ThreadPoolExecutor(max_workers=max_concurrency) as executor:
             results = list(
-                executor.map(lambda c: _exec_tool_call(c, registry, sink), calls)
+                executor.map(
+                    lambda c: _exec_tool_call(c, registry, sink, policy), calls
+                )
             )
         transcript.extend(results)
         sink.emit(TurnEnd())
