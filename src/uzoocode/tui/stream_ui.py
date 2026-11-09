@@ -32,6 +32,7 @@ from rich.cells import cell_len
 
 from uzoocode.agent.agent import Agent
 from uzoocode.approval import ApprovalGate
+from uzoocode.tools import format_tool_call
 from uzoocode.agent.events import (
     AgentEnd,
     AgentStart,
@@ -770,7 +771,7 @@ class StreamUI:
             self._dirty = True
         elif isinstance(event, ToolExecutionStart):
             self._commit_live()
-            desc = repr(event.arguments)
+            desc = format_tool_call(event.name, event.arguments)
             if len(desc) > _MAX_TOOL_ARGS:
                 desc = desc[:_MAX_TOOL_ARGS] + "..."
             self._append_line(f"⚙ {event.name} {desc}", "yellow")
@@ -813,7 +814,7 @@ class StreamUI:
                     elif isinstance(block, TextContent) and block.text.strip():
                         self._append_line(block.text, "white")
                     elif isinstance(block, ToolCall):
-                        desc = repr(block.arguments)
+                        desc = format_tool_call(block.name, block.arguments)
                         if len(desc) > _MAX_TOOL_ARGS:
                             desc = desc[:_MAX_TOOL_ARGS] + "..."
                         self._append_line(f"⚙ {block.name} {desc}", "yellow")
@@ -1402,7 +1403,7 @@ class StreamUI:
                         self._status = ""
                         self._force_full = True
                     else:
-                        args_repr = repr(req.args)
+                        args_repr = format_tool_call(req.name, req.args)
                         if len(args_repr) > 60:
                             args_repr = args_repr[:60] + "…"
                         self._status = f"approve {req.name} {args_repr}? [Enter=да / Esc=нет]"

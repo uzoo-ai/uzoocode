@@ -19,6 +19,7 @@ from uzoocode.agent.events import (
     ToolExecutionEnd,
     ToolExecutionStart,
 )
+from uzoocode.tools import format_tool_call
 
 
 class PrintSink(Sink):
@@ -41,7 +42,8 @@ class PrintSink(Sink):
             print(event.text, file=self.out, end="", flush=True)
         elif isinstance(event, ToolExecutionStart):
             self._in_assistant = False
-            print(f"\n\n⚙ {event.name} {event.arguments!r}", file=self.out, flush=True)
+            desc = format_tool_call(event.name, event.arguments)
+            print(f"\n\n⚙ {event.name} {desc}", file=self.out, flush=True)
         elif isinstance(event, ToolExecutionEnd):
             status = "ok" if not event.is_error else "error"
             print(f"\n  └─ [{status}] ({event.duration_s:.2f}s)", file=self.out, flush=True)
