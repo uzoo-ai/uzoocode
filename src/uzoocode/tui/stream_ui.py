@@ -28,6 +28,7 @@ from rich.console import Console
 from rich.live import Live
 from rich.segment import Segments
 from rich.text import Text
+from rich.cells import cell_len
 
 from uzoocode.agent.agent import Agent
 from uzoocode.approval import ApprovalGate
@@ -192,6 +193,9 @@ class StreamUI:
         # Flow-renderer state: which body rows and footer were physically written.
         self._emitted_rows: list[str] = []
         self._emitted_footer = ("", "")
+        # Actual terminal row count of the last-written footer (prompt may wrap
+        # across several lines); used to reposition before the next redraw.
+        self._emitted_footer_h = 0
         self._flow_started = False
         # Last-flushed frame snapshot, to skip redundant refreshes. `_last_prompt`
         # starts as a sentinel so the very first tick always draws a frame.
@@ -366,6 +370,22 @@ class StreamUI:
         if self._status:
             f.append("\n" + self._status)
         return f
+
+    def _footer_rows(self) -> int:
+        """Terminal rows the current footer occupies (blank + wrapped prompt + status).
+
+        The prompt can wrap past the right edge; the flow renderer must know the
+        real height to reposition before redrawing, else long input duplicates.
+
+        Height is derived from terminal cell width (``ceil(cell_len/width)``) to
+        match real terminal hardware wrap — rich's ``Text.wrap`` mis-splits long
+        unbroken words and would overcount at wrap boundaries."""
+        width = max(1, self._console.width)
+        rows = 1  # blank separator row
+        rows += max(1, -(-cell_len(f"> {self._prompt}") // width))
+        if self._status:
+            rows += max(1, -(-cell_len(self._status) // width))
+        return rows
 
     def compose(self, height: int | None = None) -> Text:
         """The single frame: committed lines + live thinking/answer + blank +
@@ -625,7 +645,7 @@ class StreamUI:
         ):
             k += 1
         old_tail = len(self._emitted_rows) - k  # previously-emitted rows being replaced
-        footer_h = 2 + (1 if self._status else 0)  # blank + prompt (+ status)
+        prev_footer_h = self._emitted_footer_h  # real height, prompt may wrap
         file = self._console.file
         text = "".join(r + "\n" for r in rows[k:])
         text += "\n"
@@ -637,19 +657,23 @@ class StreamUI:
             file.write("\x1b[H\r\x1b[J")
         elif self._flow_started:
             # Move up to the top row this update replaces. From the end of the
-            # footer (status) to the first replaced body row k is
-            # old_tail + footer_h - 1 rows (footer_h = blank+prompt+status).
-            up = old_tail + footer_h - 1
+            # previous footer to the first replaced body row k is
+            # old_tail + prev_footer_h - 1 rows (prev_footer_h counts the blank
+            # separator + every wrapped prompt/status line that was written).
+            up = old_tail + prev_footer_h - 1
             if up > 0:
                 file.write(f"\x1b[{up}A")
             # CUU keeps the column (end of the status line); return to column 0
             # so \x1b[J clears whole lines and the rewrite starts at the left
-            # edge (no leftover prefix / no shifted indentation).
+            # edge (no leftover prefix / no shifted indentation). Clear runs to
+            # the end of the screen, erasing the entire old footer region even
+            # when it wrapped across several rows.
             file.write("\r\x1b[J")
         file.write(text)
         file.flush()
         self._emitted_rows = rows
         self._emitted_footer = footer
+        self._emitted_footer_h = self._footer_rows()
         self._flow_started = True
         self._force_full = False
         self._mark_flushed()
