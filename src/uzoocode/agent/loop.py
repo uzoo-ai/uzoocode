@@ -12,7 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from uzoocode.ai.models import Models
-from uzoocode.ai.types import Message, StreamChunk, ToolCall, Usage
+from uzoocode.ai.types import Message, ToolCall, Usage
 from uzoocode.agent.events import (
     AgentEnd,
     AgentStart,

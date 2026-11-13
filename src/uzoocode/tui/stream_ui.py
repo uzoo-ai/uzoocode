@@ -25,7 +25,6 @@ import time
 from collections.abc import Callable
 
 from rich.console import Console
-from rich.live import Live
 from rich.segment import Segments
 from rich.text import Text
 from rich.cells import cell_len
@@ -49,7 +48,6 @@ from uzoocode.ai.types import Message, TextContent, Thinking, ToolCall, Usage
 _FRAME_S = 1 / 60
 _MAX_TOOL_ARGS = 200
 _MAX_TOOL_OUTPUT = 2000
-_MAX_DIFF_LINES = 120
 # Read-pace streaming: reveal ~`_CHARS_PER_SECOND` chars/sec on wall-clock
 # (independent of frame rate), so text appears smoothly enough to read as it
 # streams — unlike a fixed per-frame budget, which at 60fps dumps ~40*60=2400
@@ -57,8 +55,8 @@ _MAX_DIFF_LINES = 120
 # speeds up a bit so it doesn't take forever. Only the live thinking/answer
 # region is paced; whole committed lines (tool headers, model markers) land
 # once, like omp.
-_CHARS_PER_SECOND = 100
-_MAX_BACKLOG = 600
+_CHARS_PER_SECOND = 250
+_MAX_BACKLOG = 1200
 
 
 # Slash commands available to the command autocomplete popup.
@@ -153,6 +151,9 @@ class StreamUI:
         # Follow-up comment typed while an approval is pending; Enter submits it
         # as a deny-with-reason (delivered to the model via the tool result).
         self._approval_comment = ""
+        # Scroll offset (leading row index) into the approval diff modal when it
+        # overflows the viewport; ↑/↓/PgUp/PgDn/Home/End scroll the diff window.
+        self._approval_scroll = 0
         self._session_id: str | None = None
         self._base_messages: list | None = None
         self._cum_usage = Usage()
@@ -337,20 +338,38 @@ class StreamUI:
             body.append("\n")
         return body
 
+    def _approval_parts(self) -> tuple[Text, Text, Text]:
+        """(header, diff, comment) text for the approval modal.
+
+        Split so the flow renderer can pin the header (top) and the in-progress
+        deny-comment (bottom) while scrolling only the diff window in between —
+        the comment stays visible as the user types it instead of landing below
+        the overflow fold."""
+        req = self._awaiting
+        tool = req.name if req is not None else "tool"
+        header = Text(
+            f"· {tool}: предпросмотр изменений · "
+            "Enter=применить · Esc=отклонить · текст+Enter=отклонить с комм.",
+            style="bold",
+        )
+        diff = self._diff_text(self._approval_preview) if self._approval_preview else Text()
+        comment = (
+            Text("> " + self._approval_comment, style="bold blue")
+            if self._approval_comment
+            else Text()
+        )
+        return header, diff, comment
+
     def _compose_approval(self) -> Text:
         """Modal body while an edit/write approval with a diff is pending."""
-        req = self._awaiting
-        body = Text(style="bold")
-        tool = req.name if req is not None else "tool"
-        body.append(
-            f"· {tool}: предпросмотр изменений · "
-            "Enter=применить · Esc=отклонить · текст+Enter=отклонить с комм."
-        )
+        header, diff, comment = self._approval_parts()
+        body = Text()
+        body.append_text(header)
         body.append("\n\n")
-        if self._approval_preview:
-            body.append_text(self._diff_text(self._approval_preview))
-        if self._approval_comment:
-            body.append("\n> " + self._approval_comment, style="bold blue")
+        body.append_text(diff)
+        if comment.plain:
+            body.append("\n")
+            body.append_text(comment)
         return body
 
     @staticmethod
@@ -626,23 +645,66 @@ class StreamUI:
     def _approval_rows(self) -> list[str]:
         """Fold the approval diff modal to terminal rows, windowed to the viewport.
 
-        Like the picker, the modal must fit on screen so the flow renderer's
-        in-place redraw stays aligned (no native-scroll duplication)."""
-        widget = self._compose_approval()
+        The modal must fit on screen so the flow renderer's in-place redraw
+        stays aligned (no native-scroll duplication). The header row and the
+        deny-comment input are pinned (top and bottom); only the diff middle is
+        a scrollable window honoring ``_approval_scroll`` (↑/↓/PgUp/PgDn/
+        Home/End), with up/down hint rows — so truncated diff lines stay
+        reachable and the in-progress comment stays visible as it's typed."""
+        header, diff, comment = self._approval_parts()
         width = max(1, self._console.width)
-        segs = widget.split("\n")
-        if segs and not segs[-1].plain:
-            segs.pop()
-        rows: list[str] = []
-        for seg in segs:
-            wrapped = list(seg.wrap(self._console, width)) or [Text("")]
-            for wr in wrapped:
-                rows.append(_ansi_row(wr, self._console))
+
+        def fold(widget: Text) -> list[str]:
+            segs = widget.split("\n")
+            if segs and not segs[-1].plain:
+                segs.pop()
+            out: list[str] = []
+            for seg in segs:
+                wrapped = list(seg.wrap(self._console, width)) or [Text("")]
+                for wr in wrapped:
+                    out.append(_ansi_row(wr, self._console))
+            return out
+
+        header_rows = fold(header)
+        diff_rows = fold(diff)
+        comment_rows = fold(comment)
         height = self._console.height
-        if height and len(rows) > height - 3:
-            cut = max(1, height - 4)
-            rows = rows[:cut] + [f"  … ещё {len(rows) - cut} строк ниже"]
-        return rows
+        # No overflow: the whole modal (header + diff + comment) fits.
+        if not height or len(header_rows) + len(diff_rows) + len(comment_rows) <= height - 3:
+            rows = header_rows + [""] + diff_rows
+            if comment_rows:
+                rows += comment_rows
+            return rows
+        return self._window_approval_rows(header_rows, diff_rows, comment_rows, height - 3)
+
+    def _window_approval_rows(
+        self, header: list[str], diff: list[str], comment: list[str], capacity: int
+    ) -> list[str]:
+        """Keep the modal header (top) and deny-comment (bottom) pinned; scroll
+        only the diff window in between, honoring ``_approval_scroll``.
+
+        Up/down hint rows appear when the diff is scrolled; the stored offset is
+        clamped back after windowing so overscroll at either end can't
+        accumulate (coming back the other way reacts on the first keypress)."""
+        n_diff = len(diff)
+        avail = max(1, capacity - len(header) - len(comment) - 1 - 2)  # -1 blank, -2 hints
+        if n_diff <= 1:
+            avail = max(1, capacity - len(header) - len(comment) - 1)
+        start = min(max(0, n_diff - avail), self._approval_scroll)
+        start = max(0, start)
+        # Clamp back so overscroll at either end can't accumulate.
+        self._approval_scroll = start
+        window = diff[start:start + avail]
+        out = list(header)
+        out.append("")
+        if n_diff and start > 0:
+            out.append(f"  … ещё {start} вверх")
+        out.extend(window)
+        if start + len(window) < n_diff:
+            out.append(f"  … ещё {n_diff - start - len(window)} вниз")
+        if comment:
+            out += comment
+        return out
 
     def _flush_flow(self) -> None:
         """Write the growing transcript APPEND-style on the normal buffer.
@@ -707,12 +769,9 @@ class StreamUI:
         self._dirty = True
 
     def _append_diff(self, diff: str) -> None:
-        lines = diff.splitlines()
-        remaining = len(lines) - _MAX_DIFF_LINES
-        for i, raw in enumerate(lines):
-            if i >= _MAX_DIFF_LINES:
-                self._append_line(f"  …diff truncated ({remaining} more lines)", "dim")
-                break
+        # No truncation: the flow renderer writes every row into the terminal's
+        # native scrollback, so a long diff is fully reachable by scrolling back.
+        for raw in diff.splitlines():
             line = raw.rstrip("\n")
             if line.startswith("--- ") or line.startswith("+++ "):
                 continue
@@ -1058,14 +1117,27 @@ class StreamUI:
                     self._approval_comment += token[1]
                     self._update_approval_status()
                 elif isinstance(token, tuple) and token[0] == "char":
-                    ch = token[1]
-                    if ch in ("y", "Y", "д", "Д"):
-                        self._resolve_approval(True)
-                    elif ch in ("n", "N", "н", "Н"):
-                        self._resolve_approval(False)
+                    # Every printable char goes to the deny-comment — approving
+                    # is Enter (empty comment), denying is Esc or text+Enter.
+                    # Never treat y/n as approve/deny shortcuts here: that would
+                    # fire the decision on the first char of a comment.
+                    self._approval_comment += token[1]
+                    self._update_approval_status()
+                elif (
+                    isinstance(token, tuple)
+                    and token[0] in ("key", "scroll")
+                    and self._approval_preview is not None
+                ):
+                    # Arrow keys / mouse wheel while the edit/write diff modal is
+                    # open scroll its window. (This branch can't be reached from
+                    # the generic "key"/"scroll" handlers below — the outer
+                    # ``elif self._awaiting is not None`` already matched and
+                    # would swallow them, so route them here explicitly.)
+                    if token[0] == "key":
+                        self._approval_scroll_move(token[1])
                     else:
-                        self._approval_comment += ch
-                        self._update_approval_status()
+                        self._approval_scroll = max(0, self._approval_scroll + token[1])
+                    self._dirty = True
             elif token == "enter":
                 if self._picker is not None:
                     self._pick_select()
@@ -1100,10 +1172,15 @@ class StreamUI:
                     self._pick_move(token[1])
                 elif self._ac_items:
                     self._ac_move(token[1])
+                elif self._awaiting is not None and self._approval_preview is not None:
+                    self._approval_scroll_move(token[1])
                 else:
                     self._handle_key(token[1])
             elif isinstance(token, tuple) and token[0] == "scroll":
-                self._scroll = max(0, self._scroll + token[1])
+                if self._awaiting is not None and self._approval_preview is not None:
+                    self._approval_scroll = max(0, self._approval_scroll + token[1])
+                else:
+                    self._scroll = max(0, self._scroll + token[1])
                 self._dirty = True
             elif isinstance(token, tuple) and token[0] == "paste":
                 self._prompt += token[1]
@@ -1241,6 +1318,29 @@ class StreamUI:
             self._scroll = 10**6
         elif seq in (b"[F", b"[4~", b"OF"):  # End -> latest
             self._scroll = 0
+
+    def _approval_scroll_move(self, seq: bytes) -> None:
+        """Scroll the overflowing approval diff window (modal-visible keys).
+
+        Down/PgDn increase the leading-row offset (reveal lower lines); the
+        upper bound is enforced in ``_window_approval_rows``, which clamps the
+        stored offset after each window, so pressing Down at the end can't
+        accumulate dead offset that Up must first "consume"."""
+        if seq == b"[B":  # Down -> further down the diff
+            self._approval_scroll += 1
+        elif seq == b"[A":  # Up -> toward the top
+            self._approval_scroll = max(0, self._approval_scroll - 1)
+        elif seq == b"[6~":  # PageDown
+            self._approval_scroll += 10
+        elif seq == b"[5~":  # PageUp
+            self._approval_scroll = max(0, self._approval_scroll - 10)
+        elif seq in (b"[F", b"[4~", b"OF"):  # End -> bottom
+            self._approval_scroll = 10**6
+        elif seq in (b"[H", b"[1~", b"OH"):  # Home -> top
+            self._approval_scroll = 0
+        else:
+            return
+        self._dirty = True
 
     async def _line_input_loop(self) -> None:
         """Windows fallback: read whole lines off stdin (no scroll keys)."""
@@ -1499,7 +1599,8 @@ class StreamUI:
         # pi's main screen. We write the transcript APPEND-style (each line
         # once), so it accumulates in native scrollback exactly once — no
         # duplicate copies — while only the tail + prompt/status reset in place.
-        console.show_cursor(False)
+        # The cursor stays visible; the flow renderer leaves it resting at the
+        # end of the input prompt after each frame.
         sys.stdout.write("\x1b[2J\x1b[H\x1b[3J")
         sys.stdout.flush()
         try:
@@ -1518,6 +1619,7 @@ class StreamUI:
                         # header carries the Enter=apply / Esc=deny / text=deny+
                         # comment prompt; the status line stays empty.
                         self._approval_preview = req.preview
+                        self._approval_scroll = 0
                         self._status = ""
                         self._force_full = True
                     else:

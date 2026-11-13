@@ -13,6 +13,7 @@ from uzoocode.config import Config
 from uzoocode.policy import load_tool_policy
 from uzoocode.print_mode import run_print
 from uzoocode.tools import create_coding_registry
+from uzoocode.tools.search import build_search_provider
 
 
 def build_agent(cfg: Config, policy=None) -> Agent:
@@ -25,7 +26,7 @@ def build_agent(cfg: Config, policy=None) -> Agent:
         extra_body=cfg.extra_body,
     )
     models = Models(provider, default_model=cfg.model, context_window=cfg.context_window)
-    registry = create_coding_registry(cfg.cwd)
+    registry = create_coding_registry(cfg.cwd, search=build_search_provider(cfg.search))
     return Agent(models, registry, system_prompt=cfg.system_prompt, policy=policy)
 
 

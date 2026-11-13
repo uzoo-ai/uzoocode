@@ -10,10 +10,11 @@ from uzoocode.tools.edit import EditTool
 from uzoocode.tools.glob import GlobTool
 from uzoocode.tools.grep import GrepTool
 from uzoocode.tools.read import ReadTool
+from uzoocode.tools.search import WebSearchProvider, WebSearchTool, build_search_provider
 from uzoocode.tools.write import WriteTool
 
 
-def create_coding_tools(cwd: str) -> list[Tool]:
+def create_coding_tools(cwd: str, search: WebSearchProvider | None = None) -> list[Tool]:
     """Build the M1 core toolset bound to a working directory."""
     return [
         ReadTool(cwd),
@@ -22,11 +23,12 @@ def create_coding_tools(cwd: str) -> list[Tool]:
         BashTool(cwd),
         GrepTool(cwd),
         GlobTool(cwd),
+        WebSearchTool(search or build_search_provider({})),
     ]
 
 
-def create_coding_registry(cwd: str) -> ToolRegistry:
-    return ToolRegistry(create_coding_tools(cwd))
+def create_coding_registry(cwd: str, search: WebSearchProvider | None = None) -> ToolRegistry:
+    return ToolRegistry(create_coding_tools(cwd, search=search))
 
 
 def _cap(s: str, limit: int) -> str:
@@ -79,6 +81,8 @@ def format_tool_call(name: str, args) -> str:
         content = d.get("content", "")
         nlines = content.count("\n") + (1 if content else 0)
         return f"{d.get('path', '?')} ({nlines} lines)"
+    if name == "web_search":
+        return f"web: {d.get('query', '')}"
     return _cap(repr(d) if d else name, 200)
 
 
