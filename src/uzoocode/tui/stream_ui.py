@@ -32,9 +32,12 @@ from rich.cells import cell_len
 from uzoocode.agent.agent import Agent
 from uzoocode.approval import ApprovalGate
 from uzoocode.tools import format_tool_call
+from uzoocode.agent.compact import compact_transcript, estimate_tokens
 from uzoocode.agent.events import (
     AgentEnd,
     AgentStart,
+    CompactionEnd,
+    CompactionStart,
     MessageDelta,
     MessageReasoning,
     QueueSink,
@@ -63,6 +66,7 @@ _MAX_BACKLOG = 1200
 _SLASH_COMMANDS = [
     {"name": "resume", "description": "продолжить сессию", "argumentHint": "<номер|id>"},
     {"name": "allow", "description": "разрешения на инструменты"},
+    {"name": "compact", "description": "сжать контекст сессии"},
     {"name": "exit", "description": "завершить приложение"},
 ]
 
@@ -135,6 +139,8 @@ class StreamUI:
         resume: bool = False,
         console: Console | None = None,
         policy=None,
+        context_window: int = 128_000,
+        compact: dict | None = None,
     ) -> None:
         self._agent_factory = agent_factory
         self._store = store
@@ -142,6 +148,10 @@ class StreamUI:
         self._resume = resume
         self._console = console or _build_console()
         self._policy = policy
+        self._context_window = int(context_window)
+        self._compact_auto = bool((compact or {}).get("auto", True))
+        self._compact_reserve = int((compact or {}).get("reserve_tokens", 16384))
+        self._compact_keep_recent = int((compact or {}).get("keep_recent_tokens", 20000))
         if policy is not None and policy.gate is None:
             policy.gate = ApprovalGate()
         # Oldest pending approval request awaiting a user decision (approve/deny).
@@ -160,6 +170,8 @@ class StreamUI:
         self._agent: Agent | None = None
         self._sink: QueueSink | None = None
         self._busy = False
+        # Prompt queued behind an auto-compaction (run after CompactionEnd).
+        self._pending_prompt = ""
         # Committed transcript lines are rich Text objects (no markup parsing),
         # so arbitrary model/user content — even "[/ x [" — renders literally.
         self._lines: list[Text] = []
@@ -811,7 +823,21 @@ class StreamUI:
                 self._append_line(line, style)
 
     def _commit_live(self) -> None:
-        """Flush the live thinking/answer into the transcript at boundaries."""
+        """Flush ALL streamed (and still-pending) thinking/answer into the
+        transcript at a boundary (tool call / agent end).
+
+        Model text that precedes tool calls streams in via reveal() at read-pace;
+        without draining the pending buffers here, only the revealed prefix would
+        be committed before the ⚙ header, leaving the rest to render below the
+        tool line it precedes (and below its output after approval). Draining
+        before a tool header keeps the model's text above the tool call + output.
+        """
+        if self._pending_t:
+            self._thinking += self._pending_t
+            self._pending_t = ""
+        if self._pending_a:
+            self._answer += self._pending_a
+            self._pending_a = ""
         if self._thinking.strip():
             self._lines.append(Text("··· " + self._thinking, style="dim italic"))
         if self._answer.strip():
@@ -820,7 +846,7 @@ class StreamUI:
         self._answer = ""
         self._dirty = True
 
-    def _set_status(self, model: str | None = None, tokens: int | None = None) -> None:
+    def _set_status(self, model: str | None = None) -> None:
         # While an approval is awaiting a decision, the approve/deny prompt owns
         # the status line — don't let event-driven model/usage updates clobber it.
         if self._awaiting is not None:
@@ -828,12 +854,18 @@ class StreamUI:
         bits = ""
         if model:
             bits += model
-        if tokens is not None:
+        if self._context_window > 0:
+            pct = self._context_tokens() / self._context_window * 100
             if bits:
                 bits += "   "
-            bits += f"{tokens} ток."
+            bits += f"{pct:.1f}% / {self._context_window // 1000}k"
+            if self._compact_auto:
+                bits += " (auto)"
         self._status = bits
         self._dirty = True
+
+    def _context_tokens(self) -> int:
+        return sum(estimate_tokens(m) for m in (self._base_messages or []))
 
     # ------------------------------------------------------------- events --
 
@@ -861,7 +893,17 @@ class StreamUI:
             self._append_line(f"  └─ [{mark}] ({event.duration_s:.2f}s)", "dim")
             self._append_tool_body(event.result, event.metadata, "red" if event.is_error else "dim")
         elif isinstance(event, UsageReport):
-            self._set_status(tokens=event.usage.total_tokens)
+            self._set_status()
+        elif isinstance(event, CompactionStart):
+            self._append_line("── сжатие контекста… ──", "dim")
+        elif isinstance(event, CompactionEnd):
+            if event.error:
+                self._append_line(f"── сжатие не удалось: {event.error} ──", "red")
+            else:
+                self._append_line(f"── контекст сжат, удержано {event.kept} сообщений ──", "bold")
+                self._set_status()
+            if event.run_prompt:
+                self._run_prompt(event.run_prompt)
         elif isinstance(event, AgentEnd):
             self._commit_live()
             if event.finish_reason == "error":
@@ -1387,6 +1429,16 @@ class StreamUI:
             else:
                 self._open_picker()
             return
+        if prompt.startswith("/compact"):
+            if self._busy:
+                return  # ignore mid-run
+            self._ensure_runtime()
+            if self._store is None or self._session_id is None or not self._base_messages:
+                self._append_line("· нечего сжимать (нет сообщений сессии)", "dim")
+                return
+            self._pending_prompt = ""
+            threading.Thread(target=self._compact_worker, daemon=True).start()
+            return
 
         if self._busy or self._agent is None and self._agent_factory is None:
             return
@@ -1400,6 +1452,21 @@ class StreamUI:
         if self._store is not None and self._session_id is None:
             self._session_id = self._store.create_session(self._cwd)
             self._first_user_prompt = prompt
+        if (
+            self._compact_auto
+            and self._session_id is not None
+            and self._base_messages
+            and self._needs_compact()
+        ):
+            self._busy = True
+            self._pending_prompt = prompt
+            threading.Thread(target=self._compact_worker, daemon=True).start()
+            return
+        self._run_prompt(prompt)
+
+    def _run_prompt(self, prompt: str) -> None:
+        """Start a run for ``prompt`` (assumes not busy) — shared by ``submit``
+        and by the post-compaction resume path."""
         self._busy = True
         self._thinking = ""
         self._answer = ""
@@ -1414,6 +1481,43 @@ class StreamUI:
             initial_messages=self._base_messages,
             initial_usage=self._cum_usage,
         )
+
+    def _needs_compact(self) -> bool:
+        return (
+            self._context_window > 0
+            and self._context_tokens() > self._context_window - self._compact_reserve
+        )
+
+    def _compact_worker(self) -> None:
+        """Summarize the old prefix of ``_base_messages`` on a background thread.
+
+        Only mutates ``_base_messages`` (a reference) and ``_cum_usage``, calls
+        thread-safe store methods, and pushes queue events — all UI writes happen
+        on the UI thread inside ``_on_event``, like the existing run worker.
+        """
+        models = self._agent.models
+        self._sink.emit(CompactionStart())
+        run_prompt = self._pending_prompt
+        try:
+            new_base, usage = compact_transcript(
+                models,
+                self._base_messages or [],
+                keep_recent_tokens=self._compact_keep_recent,
+            )
+        except Exception as exc:
+            self._sink.emit(CompactionEnd(error=str(exc), run_prompt=run_prompt))
+            return
+        if new_base is self._base_messages:
+            # Unchanged (nothing to compact / empty summary): no persistence.
+            self._sink.emit(CompactionEnd(kept=0, error="нечего сжимать", run_prompt=run_prompt))
+            return
+        self._base_messages = new_base
+        self._cum_usage.prompt_tokens += usage.prompt_tokens
+        self._cum_usage.completion_tokens += usage.completion_tokens
+        if self._store is not None and self._session_id is not None:
+            self._store.replace_messages(self._session_id, new_base)
+            self._store.update_usage(self._session_id, self._cum_usage)
+        self._sink.emit(CompactionEnd(kept=len(new_base) - 2, run_prompt=run_prompt))
 
     def _open_picker(self) -> None:
         if self._store is None:
@@ -1531,6 +1635,7 @@ class StreamUI:
             self._store.update_usage(self._session_id, usage)
         self._base_messages = transcript
         self._cum_usage = usage
+        self._set_status()
         # Auto-title a fresh session (one short topic name via the model).
         if (
             self._store is not None
@@ -1650,7 +1755,17 @@ def run_tui(
     cwd: str = "",
     resume: bool = False,
     policy=None,
+    context_window: int = 128_000,
+    compact: dict | None = None,
 ) -> None:
     asyncio.run(
-        StreamUI(agent_factory, store=store, cwd=cwd, resume=resume, policy=policy).run()
+        StreamUI(
+            agent_factory,
+            store=store,
+            cwd=cwd,
+            resume=resume,
+            policy=policy,
+            context_window=context_window,
+            compact=compact,
+        ).run()
     )

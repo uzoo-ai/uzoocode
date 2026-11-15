@@ -193,6 +193,39 @@ class SessionStore:
             ).fetchall()
         return [deserialize_message(row["payload_json"]) for row in rows]
 
+    def replace_messages(self, session_id: str, messages: list[Message]) -> None:
+        """Replace the session's entries with ``messages`` (used after compaction).
+
+        Deletes all existing entries, then re-inserts with fresh seq numbering.
+        Reuses the same insert logic (including title-from-first-user-text) as
+        :meth:`append_messages`. The session's usage row is untouched here —
+        callers update it separately via :meth:`update_usage`.
+        """
+        with self._connect() as conn:
+            row = conn.execute("SELECT title FROM sessions WHERE id=?", (session_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"unknown session: {session_id}")
+            conn.execute("DELETE FROM entries WHERE session_id=?", (session_id,))
+            now = int(time.time())
+            if not row["title"]:
+                title = _first_user_text(messages)
+                if title:
+                    conn.execute("UPDATE sessions SET title=? WHERE id=?", (title, session_id))
+            for offset, m in enumerate(messages):
+                conn.execute(
+                    "INSERT INTO entries(id, session_id, parent_id, seq, role, payload_json, created_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (
+                        str(uuid.uuid4()),
+                        session_id,
+                        None,
+                        offset,
+                        m.role,
+                        serialize_message(m),
+                        now,
+                    ),
+                )
+
 
 # ------------------------------------------------------------- serialization --
 

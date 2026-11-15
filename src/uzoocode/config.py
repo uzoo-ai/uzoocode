@@ -30,6 +30,13 @@ class Config:
     tools: dict = field(default_factory=dict)
     # web_search backend config (backend + API keys). See tools/search.py.
     search: dict = field(default_factory=dict)
+    # TUI context auto-compaction near the model's context window. See
+    # agent/compact.py.
+    #   compact:
+    #     auto: true            # auto-compact between turns near the limit (default)
+    #     reserve_tokens: 16384 # compact when context_tokens > context_window - reserve
+    #     keep_recent_tokens: 20000 # approximate tokens of recent tail kept verbatim
+    compact: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: str | None = None) -> "Config":
@@ -52,6 +59,7 @@ class Config:
         cfg.extra_headers = data.get("extra_headers", {})
         cfg.tools = data.get("tools", {}) or {}
         cfg.search = data.get("search", {}) or {}
+        cfg.compact = data.get("compact", {}) or {}
         # env overrides
         cfg.api_key = cfg.api_key or os.environ.get("UZOOCODE_API_KEY")
         cfg.base_url = cfg.base_url or os.environ.get("UZOOCODE_BASE_URL", "")

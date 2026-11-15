@@ -84,6 +84,18 @@ class AgentEnd:
     error: str = ""  # human-readable message when finish_reason == "error"
 
 
+@dataclass
+class CompactionStart:
+    pass
+
+
+@dataclass
+class CompactionEnd:
+    kept: int = 0
+    error: str = ""
+    run_prompt: str | None = None
+
+
 AgentEvent = (
     AgentStart
     | TurnStart
@@ -96,6 +108,8 @@ AgentEvent = (
     | UsageReport
     | TurnEnd
     | AgentEnd
+    | CompactionStart
+    | CompactionEnd
 )
 
 
