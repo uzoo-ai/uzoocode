@@ -14,7 +14,8 @@ from collections.abc import Callable
 from uzoocode.ai.models import Models
 from uzoocode.ai.types import Message, Usage
 from uzoocode.agent import loop as _loop
-from uzoocode.agent.events import Sink
+from uzoocode.agent.events import Sink, AgentEnd
+from uzoocode.agent.judge import is_unexpected_stop
 from uzoocode.tools.base import ToolRegistry
 
 logger = logging.getLogger("uzoocode")
@@ -30,6 +31,8 @@ class Agent:
         turn_limit: int = _loop.DEFAULT_TURN_LIMIT,
         max_concurrency: int = _loop.DEFAULT_MAX_CONCURRENCY,
         policy=None,
+        unexpected_stop: bool = False,
+        judge_model: str = "",
     ) -> None:
         self.models = models
         self.registry = registry
@@ -37,6 +40,14 @@ class Agent:
         self.turn_limit = turn_limit
         self.max_concurrency = max_concurrency
         self.policy = policy
+        if unexpected_stop:
+            from uzoocode.agent.judge import classify_unexpected_stop
+
+            self._judge = lambda msg, req: classify_unexpected_stop(
+                msg, req, models, judge_model=judge_model
+            )
+        else:
+            self._judge = None
 
     def run(
         self,
@@ -58,6 +69,7 @@ class Agent:
             initial_messages=initial_messages,
             initial_usage=initial_usage,
             policy=self.policy,
+            judge=self._judge,
         )
 
     def run_in_background(
@@ -90,7 +102,6 @@ class Agent:
             # Log the full failure (traceback) so the real cause is recoverable,
             # then surface it as an AgentEnd(error) with a message the UI can show.
             logger.exception("agent run failed")
-            from uzoocode.agent.events import AgentEnd
 
             sink.emit(
                 AgentEnd(

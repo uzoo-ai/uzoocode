@@ -38,6 +38,8 @@ from uzoocode.agent.events import (
     AgentStart,
     CompactionEnd,
     CompactionStart,
+    JudgeResult,
+    MessageCommitted,
     MessageDelta,
     MessageReasoning,
     QueueSink,
@@ -185,6 +187,10 @@ class StreamUI:
         self._prompt = ""
         # Lines scrolled up from the bottom; 0 = latest (bottom-aligned).
         self._scroll = 0
+        # True while the viewport is showing an in-app scrollback window (as
+        # opposed to append-style at the bottom). Used to force a clean redraw
+        # when returning to the bottom.
+        self._scrolled_view = False
         # Streaming-smoothness instrumentation: (monotonic, visible chars) per
         # flushed frame. Read by scripts/measure_streaming.py for a verdict.
         self._measure: list[tuple[float, int]] = []
@@ -470,8 +476,10 @@ class StreamUI:
             wrapped = list(seg.wrap(self._console, width))
             grid.extend(wrapped if wrapped else [Text("")])
         total = len(grid)
-        end = max(0, total - self._scroll)
-        start = max(0, end - avail)
+        # 'scroll' hides rows below the viewport; clamp so deep scroll reaches
+        # the very top instead of running off it (Home shows line 0).
+        end = min(total, max(avail, total - self._scroll))
+        start = min(end, max(0, end - avail))
         for r in grid[start:end]:
             frame.append_text(r)
             frame.append("\n")
@@ -733,6 +741,45 @@ class StreamUI:
             return
         rows = self._body_terminal_rows(True)
         footer = (self._prompt, self._status)
+
+        # In-app scrollback: when the user has scrolled up (PageUp/Home/↑/wheel),
+        # window the full in-memory transcript honoring `_scroll` with the footer
+        # pinned, and re-render that window in place. This makes the WHOLE
+        # history browsable even when the session exceeds the terminal's native
+        # scrollback buffer (which evicts the top on long resumes) — plain
+        # append-style would leave the earliest lines unreachable.
+        if self._scroll > 0:
+            self._scrolled_view = True
+            file = self._console.file
+            file.write("\x1b[H\r\x1b[J")
+            file.write(self._flow_scroll_text(rows, footer))
+            file.flush()
+            self._emitted_rows = rows
+            self._emitted_footer = footer
+            self._emitted_footer_h = self._footer_rows()
+            self._flow_started = True
+            self._force_full = False
+            self._mark_flushed()
+            return
+
+        # Returned to the bottom from an in-app scrollback view: repaint the live
+        # bottom window on screen so the append-style bookkeeping (full transcript
+        # in native scrollback, tail in the viewport) is re-established from a
+        # clean anchor before normal incremental writes resume.
+        if self._scrolled_view:
+            self._scrolled_view = False
+            file = self._console.file
+            file.write("\x1b[H\r\x1b[J")
+            file.write(self._flow_scroll_text(rows, footer))
+            file.flush()
+            self._emitted_rows = rows
+            self._emitted_footer = footer
+            self._emitted_footer_h = self._footer_rows()
+            self._flow_started = True
+            self._force_full = False
+            self._mark_flushed()
+            return
+
         if self._flow_started and rows == self._emitted_rows and footer == self._emitted_footer:
             return
         k = 0
@@ -773,6 +820,30 @@ class StreamUI:
         self._flow_started = True
         self._force_full = False
         self._mark_flushed()
+
+    def _flow_scroll_text(self, rows: list[str], footer) -> str:
+        """Terminal text for one in-app scrollback frame: an ``_scroll``-offset
+        window of the full transcript rows plus the pinned prompt/status footer.
+
+        Mirrors ``compose(height)`` windowing (footer pinned at the bottom) so
+        scrolling up reveals older history even when the terminal's native
+        scrollback buffer has evicted the earliest lines."""
+        height = max(1, self._console.height)
+        avail = max(0, height - self._footer_rows())
+        total = len(rows)
+        # 'scroll' hides rows below the viewport; its bottom edge sits at
+        # `total - scroll`. Clamp the edge so the window never runs off the top:
+        # once fewer than `avail` rows remain below it (i.e. we've scrolled deep),
+        # anchor at the very top and fill the viewport (Home reaches line 0).
+        end = min(total, max(avail, total - self._scroll))
+        start = min(end, max(0, end - avail))
+        window = rows[start:end]
+        text = "".join(r + "\n" for r in window)
+        text += "\n"
+        text += f"> {self._prompt}"
+        if self._status:
+            text += "\n" + self._status
+        return text
 
     # ---------------------------------------------------------- commit -----
 
@@ -894,6 +965,40 @@ class StreamUI:
             self._append_tool_body(event.result, event.metadata, "red" if event.is_error else "dim")
         elif isinstance(event, UsageReport):
             self._set_status()
+            # Persist cumulative usage so a mid-run quit doesn't lose accounting.
+            if self._store is not None and self._session_id is not None:
+                self._store.update_usage(self._session_id, event.usage)
+        elif isinstance(event, JudgeResult):
+            verdict = {True: "да (стоп без действия)", False: "нет", None: "сбой"}.get(
+                event.verdict, str(event.verdict)
+            )
+            ans = (event.answer or "").strip().replace("\n", " ")
+            label = f"⚖ judge: {verdict}"
+            if ans:
+                label += f" → «{ans[:80]}»"
+            if event.verdict is True:
+                tail = (event.message_tail or "").strip().replace("\n", " ")
+                label += f" · «{tail[-80:]}»"
+            self._append_line(label, "dim")
+            if self._store is not None and self._session_id is not None:
+                self._store.record_judge(
+                    self._session_id,
+                    event.verdict,
+                    event.answer,
+                    event.message_tail,
+                    event.question,
+                )
+            self._dirty = True
+        elif isinstance(event, MessageCommitted):
+            # Incremental persistence: each finalized message batch is written as
+            # soon as it completes, so quitting mid-run only ever loses the
+            # in-flight (not-yet-finalized) turn — never the whole session.
+            if (
+                self._store is not None
+                and self._session_id is not None
+                and event.messages
+            ):
+                self._store.append_messages(self._session_id, event.messages)
         elif isinstance(event, CompactionStart):
             self._append_line("── сжатие контекста… ──", "dim")
         elif isinstance(event, CompactionEnd):
@@ -910,22 +1015,38 @@ class StreamUI:
                 self._append_line("── завершение с ошибкой ──", "red")
                 if event.error:
                     self._append_line(event.error, "red")
+            elif event.finish_reason in ("turn_limit", "truncated", "unfinished"):
+                reason = {
+                    "turn_limit": f"достигнут лимит оборотов ({event.turns})",
+                    "truncated": "ответ оборван лимитом вывода до выполнения инструмента",
+                    "unfinished": "незавершённый/повторяющийся ответ без действия",
+                }.get(event.finish_reason, event.finish_reason)
+                self._append_line(
+                    f"── прервано: {reason}, "
+                    "задача не завершена — отправьте следующее сообщение, чтобы продолжить ──",
+                    "yellow",
+                )
             else:
                 self._append_line(
                     f"── готово ({event.finish_reason}, {event.turns} об., "
                     f"{event.total_usage.total_tokens} ток.)",
                     "bold",
                 )
+            if self._store is not None and self._session_id is not None:
+                self._store.update_finish_reason(self._session_id, event.finish_reason)
             self._busy = False
             self._dirty = True
 
     # --------------------------------------------------------- history ui ---
 
     def _append_history(self) -> None:
-        if not self._base_messages:
+        if self._store is None or self._session_id is None:
+            return
+        history = self._store.load_branch(self._session_id)
+        if not history:
             return
         self._append_line("── история сессии ──", "dim")
-        for m in self._base_messages:
+        for m in history:
             if m.role == "system":
                 continue
             if m.role == "assistant":
@@ -1515,7 +1636,12 @@ class StreamUI:
         self._cum_usage.prompt_tokens += usage.prompt_tokens
         self._cum_usage.completion_tokens += usage.completion_tokens
         if self._store is not None and self._session_id is not None:
-            self._store.replace_messages(self._session_id, new_base)
+            # Soft persistence: the summarized prefix is marked hidden (full
+            # history stays in the DB), the summary becomes the active system
+            # message, and the kept tail stays active.
+            self._store.soft_compact(
+                self._session_id, keep_active=len(new_base) - 2, summary=new_base[1]
+            )
             self._store.update_usage(self._session_id, self._cum_usage)
         self._sink.emit(CompactionEnd(kept=len(new_base) - 2, run_prompt=run_prompt))
 
@@ -1617,7 +1743,7 @@ class StreamUI:
             self._append_line("· нет сессии для resume", "dim")
             return
         self._session_id = session.id
-        self._base_messages = self._store.load_branch(session.id)
+        self._base_messages = self._store.load_active(session.id)
         self._cum_usage = session.usage
         self._clear_transcript()
         self._append_history()
@@ -1629,9 +1755,10 @@ class StreamUI:
 
     def _on_run_done(self, result) -> None:
         transcript, usage = result
-        prior = self._base_messages if self._base_messages is not None else []
+        # Messages are persisted incrementally (via MessageCommitted events) and
+        # usage on each UsageReport, so no bulk write is needed here — a mid-run
+        # quit already left every finalized message in the store.
         if self._store is not None and self._session_id is not None:
-            self._store.append_messages(self._session_id, transcript[len(prior):])
             self._store.update_usage(self._session_id, usage)
         self._base_messages = transcript
         self._cum_usage = usage
@@ -1687,7 +1814,7 @@ class StreamUI:
             resumed = self._store.latest_session(self._cwd)
             if resumed is not None:
                 self._session_id = resumed.id
-                self._base_messages = self._store.load_branch(self._session_id)
+                self._base_messages = self._store.load_active(self._session_id)
                 self._cum_usage = resumed.usage
                 self._title_done = True
                 self._append_history()

@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS entries(
   role TEXT NOT NULL,
   payload_json TEXT NOT NULL,
   created_at INTEGER NOT NULL,
+  hidden INTEGER NOT NULL DEFAULT 0,
   FOREIGN KEY(session_id) REFERENCES sessions(id)
 );
 CREATE INDEX IF NOT EXISTS idx_entries_session ON entries(session_id, seq);
@@ -80,9 +81,20 @@ class SessionStore:
 
     @staticmethod
     def _migrate(conn: sqlite3.Connection) -> None:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
-        if "title" not in cols:
+        scol = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
+        if "title" not in scol:
             conn.execute("ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''")
+        if "last_finish_reason" not in scol:
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN last_finish_reason TEXT NOT NULL DEFAULT ''"
+            )
+        if "judge_log" not in scol:
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN judge_log TEXT NOT NULL DEFAULT '[]'"
+            )
+        ecols = {r[1] for r in conn.execute("PRAGMA table_info(entries)")}
+        if "hidden" not in ecols:
+            conn.execute("ALTER TABLE entries ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
 
     # -------------------------------------------------------------- sessions --
 
@@ -134,6 +146,55 @@ class SessionStore:
                 (_usage_json(usage), session_id),
             )
 
+    def update_finish_reason(self, session_id: str, reason: str) -> None:
+        """Record how the last run for this session ended (stop / turn_limit /
+        truncated / error / …), so the stop is reconstructable after the fact.
+        """
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE sessions SET last_finish_reason=? WHERE id=?",
+                (reason, session_id),
+            )
+
+    def record_judge(
+        self,
+        session_id: str,
+        verdict: "bool | None",
+        answer: str,
+        message_tail: str = "",
+        question: str = "",
+    ) -> None:
+        """Append an unexpected-stop judge decision to the session's judge_log
+        (a JSON array), so misclassifications are reconstructable after the fact.
+        The full classifier prompt and the model's full raw answer are stored
+        verbatim (no truncation) for post-hoc audit.
+        """
+        import time as _time
+
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT judge_log FROM sessions WHERE id=?", (session_id,)
+            ).fetchone()
+            if row is None:
+                return
+            try:
+                log = json.loads(row["judge_log"] or "[]")
+            except json.JSONDecodeError:
+                log = []
+            log.append(
+                {
+                    "at": int(_time.time()),
+                    "verdict": verdict,
+                    "question": question,
+                    "answer": answer,
+                    "message": message_tail,
+                }
+            )
+            conn.execute(
+                "UPDATE sessions SET judge_log=? WHERE id=?",
+                (json.dumps(log, ensure_ascii=False), session_id),
+            )
+
     def set_title(self, session_id: str, title: str) -> None:
         """Set the auto-generated session title (no-op if the session is gone)."""
         with self._connect() as conn:
@@ -171,8 +232,8 @@ class SessionStore:
                     conn.execute("UPDATE sessions SET title=? WHERE id=?", (title, session_id))
             for offset, m in enumerate(messages):
                 conn.execute(
-                    "INSERT INTO entries(id, session_id, parent_id, seq, role, payload_json, created_at) "
-                    "VALUES (?,?,?,?,?,?,?)",
+                    "INSERT INTO entries(id, session_id, parent_id, seq, role, payload_json, created_at, hidden) "
+                    "VALUES (?,?,?,?,?,?,?,0)",
                     (
                         str(uuid.uuid4()),
                         session_id,
@@ -185,45 +246,72 @@ class SessionStore:
                 )
 
     def load_branch(self, session_id: str) -> list[Message]:
-        """Return the session's messages in order (leaf branch of this session)."""
+        """Return the session's FULL message history in insertion order (leaf
+        branch of this session), including messages hidden by auto-compaction.
+
+        Used for terminal history display. The active context (what is sent to
+        the model) is :meth:`load_active`.
+        """
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT role, payload_json FROM entries WHERE session_id=? ORDER BY seq",
+                "SELECT role, payload_json FROM entries WHERE session_id=? ORDER BY rowid",
                 (session_id,),
             ).fetchall()
         return [deserialize_message(row["payload_json"]) for row in rows]
 
-    def replace_messages(self, session_id: str, messages: list[Message]) -> None:
-        """Replace the session's entries with ``messages`` (used after compaction).
-
-        Deletes all existing entries, then re-inserts with fresh seq numbering.
-        Reuses the same insert logic (including title-from-first-user-text) as
-        :meth:`append_messages`. The session's usage row is untouched here —
-        callers update it separately via :meth:`update_usage`.
+    def load_active(self, session_id: str) -> list[Message]:
+        """Return the session's ACTIVE messages (not hidden by compaction), in
+        context order — the transcript actually sent to the model.
         """
         with self._connect() as conn:
-            row = conn.execute("SELECT title FROM sessions WHERE id=?", (session_id,)).fetchone()
-            if row is None:
-                raise ValueError(f"unknown session: {session_id}")
-            conn.execute("DELETE FROM entries WHERE session_id=?", (session_id,))
-            now = int(time.time())
-            if not row["title"]:
-                title = _first_user_text(messages)
-                if title:
-                    conn.execute("UPDATE sessions SET title=? WHERE id=?", (title, session_id))
-            for offset, m in enumerate(messages):
+            rows = conn.execute(
+                "SELECT role, payload_json FROM entries WHERE session_id=? AND hidden=0 ORDER BY seq",
+                (session_id,),
+            ).fetchall()
+        return [deserialize_message(row["payload_json"]) for row in rows]
+
+    def soft_compact(
+        self, session_id: str, keep_active: int, summary: Message
+    ) -> None:
+        """Soft compaction: summarize-was-applied persistence that PRESERVES history.
+
+        Marks the summarized prefix of the active transcript as ``hidden`` (the
+        original rows stay for history), inserts ``summary`` as the active system
+        summary, and renumbers the surviving active rows so :meth:`load_active`
+        yields ``[system, summary, ...tail]`` in order. Nothing is deleted — full
+        history remains available via :meth:`load_branch`.
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, role FROM entries WHERE session_id=? AND hidden=0 ORDER BY seq",
+                (session_id,),
+            ).fetchall()
+            if not rows:
+                return
+            # rows[0] is the agent system prompt — never hidden. Keep the last
+            # `keep_active` non-system active rows as the verbatim tail; hide the rest.
+            tail = rows[len(rows) - keep_active:] if keep_active > 0 else []
+            tail_ids = {r["id"] for r in tail}
+            for r in rows[1:]:
+                if r["id"] not in tail_ids:
+                    conn.execute("UPDATE entries SET hidden=1 WHERE id=?", (r["id"],))
+            conn.execute(
+                "INSERT INTO entries(id, session_id, parent_id, seq, role, payload_json, created_at, hidden) "
+                "VALUES (?,?,?,?,?,?,?,0)",
+                (
+                    str(uuid.uuid4()),
+                    session_id,
+                    None,
+                    1,
+                    summary.role,
+                    serialize_message(summary),
+                    int(time.time()),
+                ),
+            )
+            # Renumber surviving active rows so active order is [system, summary, tail…].
+            for offset, r in enumerate(tail):
                 conn.execute(
-                    "INSERT INTO entries(id, session_id, parent_id, seq, role, payload_json, created_at) "
-                    "VALUES (?,?,?,?,?,?,?)",
-                    (
-                        str(uuid.uuid4()),
-                        session_id,
-                        None,
-                        offset,
-                        m.role,
-                        serialize_message(m),
-                        now,
-                    ),
+                    "UPDATE entries SET seq=? WHERE id=?", (offset + 2, r["id"])
                 )
 
 

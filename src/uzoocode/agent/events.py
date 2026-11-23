@@ -13,7 +13,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
 
-from uzoocode.ai.types import Usage
+from uzoocode.ai.types import Message, Usage
 
 
 @dataclass
@@ -77,11 +77,40 @@ class TurnEnd:
 
 
 @dataclass
+class MessageCommitted:
+    """One or more finalized transcript messages persisted to the session store.
+
+    Emitted by the agent loop each time it appends messages to the transcript,
+    so consumers can persist incrementally instead of only at ``AgentEnd``
+    (which would lose in-flight turns when the UI quits mid-run).
+    """
+
+    messages: list[Message] = field(default_factory=list)
+
+
+@dataclass
 class AgentEnd:
     finish_reason: str = ""
     turns: int = 0
     total_usage: Usage = field(default_factory=Usage)
     error: str = ""  # human-readable message when finish_reason == "error"
+
+
+@dataclass
+class JudgeResult:
+    """Outcome of an unexpected-stop judge call, surfaced for the UI/log.
+
+    ``verdict`` is True (unexpected stop → nudged), False (genuine completion),
+    or None (judge call failed — treated as completion). ``message_tail`` is
+    the classified assistant text in full (the TUI renders its tail; the store
+    persists it whole), ``answer`` the judge's raw reply, and ``question`` the
+    exact classifier prompt that was sent (for post-hoc audit).
+    """
+
+    verdict: "bool | None" = None
+    message_tail: str = ""
+    answer: str = ""
+    question: str = ""
 
 
 @dataclass
@@ -107,7 +136,9 @@ AgentEvent = (
     | ToolExecutionEnd
     | UsageReport
     | TurnEnd
+    | MessageCommitted
     | AgentEnd
+    | JudgeResult
     | CompactionStart
     | CompactionEnd
 )

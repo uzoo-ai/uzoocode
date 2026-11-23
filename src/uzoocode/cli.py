@@ -8,6 +8,7 @@ import sys
 
 from uzoocode.ai.models import Models
 from uzoocode.ai.openai_compat import OpenAICompatProvider
+from uzoocode.agent import loop as _loop
 from uzoocode.agent.agent import Agent
 from uzoocode.config import Config
 from uzoocode.policy import load_tool_policy
@@ -27,7 +28,15 @@ def build_agent(cfg: Config, policy=None) -> Agent:
     )
     models = Models(provider, default_model=cfg.model, context_window=cfg.context_window)
     registry = create_coding_registry(cfg.cwd, search=build_search_provider(cfg.search))
-    return Agent(models, registry, system_prompt=cfg.system_prompt, policy=policy)
+    return Agent(
+        models,
+        registry,
+        system_prompt=cfg.system_prompt,
+        policy=policy,
+        turn_limit=cfg.turn_limit or _loop.DEFAULT_TURN_LIMIT,
+        unexpected_stop=cfg.unexpected_stop,
+        judge_model=cfg.judge_model,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -102,14 +111,14 @@ def main(argv: list[str] | None = None) -> int:
         session = store.latest_session(cfg.cwd)
         if session is not None:
             session_id = session.id
-            base_messages = store.load_branch(session_id)
+            base_messages = store.load_active(session_id)
             initial_usage = session.usage
             print(f"resuming session {session_id} ({len(base_messages)} messages)", file=sys.stderr)
     if session_id is None:
         session_id = store.create_session(cfg.cwd)
         print(f"new session {session_id}", file=sys.stderr)
 
-    transcript, usage = run_print(
+    transcript, usage, finish_reason = run_print(
         agent_factory(), prompt,
         initial_messages=base_messages,
         initial_usage=initial_usage,
@@ -118,6 +127,7 @@ def main(argv: list[str] | None = None) -> int:
     base = base_messages or []
     store.append_messages(session_id, transcript[len(base):])
     store.update_usage(session_id, usage)
+    store.update_finish_reason(session_id, finish_reason)
     return 0
 
 

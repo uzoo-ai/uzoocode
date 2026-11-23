@@ -26,6 +26,7 @@ class PrintSink(Sink):
     def __init__(self, out=None) -> None:
         self.out = out or sys.stdout
         self._in_assistant = False
+        self.finish_reason: str = ""
 
     def emit(self, event) -> None:
         if isinstance(event, AgentStart):
@@ -48,6 +49,15 @@ class PrintSink(Sink):
             status = "ok" if not event.is_error else "error"
             print(f"\n  └─ [{status}] ({event.duration_s:.2f}s)", file=self.out, flush=True)
         elif isinstance(event, AgentEnd):
+            self.finish_reason = event.finish_reason
+            if event.finish_reason in ("turn_limit", "truncated", "unfinished"):
+                print(
+                    f"\n\n── stopped: {event.finish_reason} ({event.turns} turns), task "
+                    f"unfinished — run again with --continue to keep going ──",
+                    file=self.out,
+                    flush=True,
+                )
+                return
             print(
                 f"\n\n── done ({event.finish_reason}, {event.turns} turn(s), "
                 f"{event.total_usage.total_tokens} tokens) ──",
@@ -57,9 +67,13 @@ class PrintSink(Sink):
 
 
 def run_print(agent: Agent, user_input: str, **run_kwargs):
-    """Run one prompt to completion, streaming events; returns (transcript, usage)."""
+    """Run one prompt to completion, streaming events.
+
+    Returns ``(transcript, usage, finish_reason)`` so callers can persist how
+    the run ended alongside the messages.
+    """
     started = time.perf_counter()
     sink = PrintSink()
-    result = agent.run(user_input, sink, **run_kwargs)
+    transcript, usage = agent.run(user_input, sink, **run_kwargs)
     print(f"elapsed {time.perf_counter() - started:.2f}s", file=sys.stderr)
-    return result
+    return transcript, usage, sink.finish_reason
