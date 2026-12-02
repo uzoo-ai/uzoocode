@@ -618,10 +618,13 @@ def _new_provider(search: dict) -> WebSearchProvider:
     return cls()
 
 
-def build_search_provider(search: dict) -> WebSearchProvider:
+def build_search_provider(search: dict) -> WebSearchProvider | None:
     """Instantiate a provider from config. Empty dict selects automatically:
-    Tavily if its key resolves, else Brave, else the parallel public aggregate."""
+    Tavily if its key resolves, else Brave, else the parallel public aggregate.
+    Returns ``None`` when ``search.enabled`` is False (web_search disabled)."""
     search = search or {}
+    if not search.get("enabled", True):
+        return None
     if search.get("backend"):
         return _new_provider(search)
     if _resolve_key(search, _TAVILY_KEY, _TAVILY_ENV):
