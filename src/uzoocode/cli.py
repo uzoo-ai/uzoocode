@@ -14,6 +14,7 @@ from uzoocode.config import Config
 from uzoocode.policy import load_tool_policy
 from uzoocode.print_mode import run_print
 from uzoocode.tools import create_coding_registry
+from uzoocode.tools.mcp import connect_mcp
 from uzoocode.tools.search import build_search_provider
 
 
@@ -27,7 +28,12 @@ def build_agent(cfg: Config, policy=None) -> Agent:
         extra_body=cfg.extra_body,
     )
     models = Models(provider, default_model=cfg.model, context_window=cfg.context_window)
-    registry = create_coding_registry(cfg.cwd, search=build_search_provider(cfg.search))
+    mcp_servers = connect_mcp(cfg.mcp_servers)
+    registry = create_coding_registry(
+        cfg.cwd,
+        search=build_search_provider(cfg.search),
+        extra_tools=[t for s in mcp_servers for t in s.tools],
+    )
     return Agent(
         models,
         registry,
@@ -36,6 +42,7 @@ def build_agent(cfg: Config, policy=None) -> Agent:
         turn_limit=cfg.turn_limit or _loop.DEFAULT_TURN_LIMIT,
         unexpected_stop=cfg.unexpected_stop,
         judge_model=cfg.judge_model,
+        mcp_servers=mcp_servers,
     )
 
 
@@ -95,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
             policy=policy,
             context_window=cfg.context_window,
             compact=cfg.compact,
+            cfg=cfg,
         )
         return 0
 
@@ -118,8 +126,9 @@ def main(argv: list[str] | None = None) -> int:
         session_id = store.create_session(cfg.cwd)
         print(f"new session {session_id}", file=sys.stderr)
 
+    agent = agent_factory()
     transcript, usage, finish_reason = run_print(
-        agent_factory(), prompt,
+        agent, prompt,
         initial_messages=base_messages,
         initial_usage=initial_usage,
     )
@@ -128,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     store.append_messages(session_id, transcript[len(base):])
     store.update_usage(session_id, usage)
     store.update_finish_reason(session_id, finish_reason)
+    agent.close()
     return 0
 
 

@@ -69,6 +69,7 @@ _SLASH_COMMANDS = [
     {"name": "resume", "description": "продолжить сессию", "argumentHint": "<номер|id>"},
     {"name": "allow", "description": "разрешения на инструменты"},
     {"name": "compact", "description": "сжать контекст сессии"},
+    {"name": "tools", "description": "инструменты и MCP-серверы"},
     {"name": "exit", "description": "завершить приложение"},
 ]
 
@@ -143,6 +144,7 @@ class StreamUI:
         policy=None,
         context_window: int = 128_000,
         compact: dict | None = None,
+        cfg=None,
     ) -> None:
         self._agent_factory = agent_factory
         self._store = store
@@ -150,6 +152,7 @@ class StreamUI:
         self._resume = resume
         self._console = console or _build_console()
         self._policy = policy
+        self._cfg = cfg
         self._context_window = int(context_window)
         self._compact_auto = bool((compact or {}).get("auto", True))
         self._compact_reserve = int((compact or {}).get("reserve_tokens", 16384))
@@ -324,6 +327,21 @@ class StreamUI:
 
     def _compose_picker(self) -> Text:
         """Modal picker body (sessions or /allow presets) with the row highlighted."""
+        if self._pick_kind == "tools":
+            body = Text(
+                "· Инструменты (↑/↓ — выбрать, Enter — вкл/выкл, Esc — отмена)",
+                style="dim",
+            )
+            body.append("\n")
+            for i, row in enumerate(self._picker or []):
+                state = "вкл" if row["enabled"] else "выкл"
+                line = f"{row['name']}: {state}"
+                if i == self._pick_idx:
+                    body.append("> " + line, style="reverse")
+                else:
+                    body.append("  " + line)
+                body.append("\n")
+            return body
         if self._pick_kind == "presets":
             labels = {
                 "all": "all — все инструменты разрешены",
@@ -1561,6 +1579,10 @@ class StreamUI:
             threading.Thread(target=self._compact_worker, daemon=True).start()
             return
 
+        if prompt.startswith("/tools"):
+            self._open_menu()
+            return
+
         if self._busy or self._agent is None and self._agent_factory is None:
             return
 
@@ -1662,6 +1684,117 @@ class StreamUI:
         self._force_full = True
         self._dirty = True
 
+    def _open_menu(self) -> None:
+        """Open the /tools toggle picker (web_search + each MCP server)."""
+        cfg = self._cfg
+        rows: list[dict] = []
+        search_cfg = (cfg.search if cfg else None) or {}
+        rows.append({
+            "kind": "search",
+            "name": "web_search",
+            "enabled": bool(search_cfg.get("enabled", True)),
+        })
+        for sname, entry in ((cfg.mcp_servers if cfg else None) or {}).items():
+            rows.append({
+                "kind": "mcp",
+                "name": str(sname),
+                "enabled": bool(entry.get("enabled", True)),
+            })
+        self._picker = rows
+        self._pick_kind = "tools"
+        self._pick_idx = 0
+        self._prompt = ""
+        self._force_full = True
+        self._dirty = True
+
+    def _toggle_menu_row(self, row: dict) -> None:
+        """Flip one /tools row: live-apply to the running agent + persist config."""
+        if self._busy:
+            self._append_line("· подождите завершения текущего запуска", "dim")
+            return
+        if self._agent is None:
+            self._ensure_runtime()
+        target = not row["enabled"]
+        if row["kind"] == "search":
+            self._set_search_enabled(target)
+        else:
+            self._set_mcp_enabled(row["name"], target)
+        row["enabled"] = target
+        self._dirty = True
+
+    def _set_search_enabled(self, enabled: bool) -> None:
+        agent = self._agent
+        cfg = self._cfg
+        reg = agent.registry
+        if not enabled:
+            if reg.remove("web_search") is not None:
+                self._append_line("· web_search выключен", "bold")
+            else:
+                self._append_line("· web_search и так выключен", "dim")
+        else:
+            if reg.get("web_search") is not None:
+                self._append_line("· web_search уже включен", "dim")
+            else:
+                from uzoocode.tools.search import WebSearchTool, build_search_provider
+                search_cfg = dict((cfg.search if cfg else None) or {})
+                search_cfg["enabled"] = True
+                provider = build_search_provider(search_cfg)
+                if provider is not None:
+                    reg.add(WebSearchTool(provider))
+                    self._append_line("· web_search включен", "bold")
+                else:
+                    self._append_line("· не удалось включить web_search", "dim")
+        self._persist_menu({"search": {"enabled": enabled}})
+
+    def _set_mcp_enabled(self, name: str, enabled: bool) -> None:
+        agent = self._agent
+        cfg = self._cfg
+        if not enabled:
+            removed = 0
+            for srv in [s for s in list(agent._mcp_servers) if s.name == name]:
+                for t in list(srv.tools):
+                    if agent.registry.remove(t.name) is not None:
+                        removed += 1
+                srv.close()
+                agent._mcp_servers.remove(srv)
+            if removed:
+                self._append_line(f"· mcp {name} выключен ({removed} tools)", "bold")
+            else:
+                self._append_line(f"· mcp {name} не подключен", "dim")
+        else:
+            entry = ((cfg.mcp_servers if cfg else None) or {}).get(name)
+            if not entry:
+                self._append_line(f"· нет конфига для mcp {name}", "dim")
+                return
+            from uzoocode.tools.mcp import connect_mcp
+            try:
+                servers = connect_mcp({name: {**entry, "enabled": True}})
+            except Exception as exc:
+                self._append_line(f"· не удалось подключить mcp {name}: {exc}", "dim")
+                return
+            if not servers:
+                self._append_line(f"· не удалось подключить mcp {name}", "dim")
+                return
+            srv = servers[0]
+            added = 0
+            for t in srv.tools:
+                if agent.registry.get(t.name) is None:
+                    agent.registry.add(t)
+                    added += 1
+            agent._mcp_servers.append(srv)
+            self._append_line(f"· mcp {name} включен ({added} tools)", "bold")
+        self._persist_menu({"mcp_servers": {name: {"enabled": enabled}}})
+
+    def _persist_menu(self, updates: dict) -> None:
+        cfg = self._cfg
+        if cfg is None:
+            return
+        from uzoocode.config import config_write_path, update_config
+        try:
+            update_config(config_write_path(cfg), updates)
+        except OSError as exc:
+            self._append_line(f"· не удалось записать конфиг: {exc}", "dim")
+
     def _open_allow_picker(self) -> None:
         """Open the /allow preset picker (mode highlight; Enter applies+persists)."""
         if self._policy is None:
@@ -1708,6 +1841,10 @@ class StreamUI:
 
     def _pick_select(self) -> None:
         picker = self._picker or []
+        if self._pick_kind == "tools" and picker:
+            if 0 <= self._pick_idx < len(picker):
+                self._toggle_menu_row(picker[self._pick_idx])
+            return
         if self._pick_kind == "presets" and picker:
             from pathlib import Path
             from uzoocode.policy import FOLDER_CONFIG_NAME, write_policy_file
@@ -1868,6 +2005,11 @@ class StreamUI:
             sys.stdout.flush()
             if line_loop is not None:
                 line_loop.cancel()
+            # Release per-run MCP resources; _agent is guaranteed by
+            # _ensure_runtime() at the top of run(), and the TUI holds one
+            # agent per app session, so this is the single shutdown point.
+            if self._agent is not None:
+                self._agent.close()
 
 
 def _user_text(m) -> str:
@@ -1884,6 +2026,7 @@ def run_tui(
     policy=None,
     context_window: int = 128_000,
     compact: dict | None = None,
+    cfg=None,
 ) -> None:
     asyncio.run(
         StreamUI(
@@ -1894,5 +2037,6 @@ def run_tui(
             policy=policy,
             context_window=context_window,
             compact=compact,
+            cfg=cfg,
         ).run()
     )

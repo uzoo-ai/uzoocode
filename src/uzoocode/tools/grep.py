@@ -9,7 +9,24 @@ from typing import Any
 
 from uzoocode.tools.base import Tool, ToolResult
 
-_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "target", "dist", "build"}
+_SKIP_DIRS = {
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "target",
+    "dist",
+    "build",
+    # Tool caches: huge minified (often single-line) payloads that bloat grep
+    # output — a single matched line can be hundreds of KB, and recursing into
+    # one produced a ~16 MB tool result that blew the model's context window.
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".nox",
+    ".tox",
+}
 _MAX_MATCHES = 200
 _BINARY_BYTES = 4096
 

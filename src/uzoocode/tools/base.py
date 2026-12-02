@@ -56,6 +56,10 @@ class ToolRegistry:
     def get(self, name: str) -> Tool | None:
         return self._tools.get(name)
 
+    def remove(self, name: str) -> Tool | None:
+        """Drop a tool by name; returns the removed tool (None if absent)."""
+        return self._tools.pop(name, None)
+
     def definitions(self) -> list[dict[str, Any]]:
         return [t.definition() for t in self._tools.values()]
 

@@ -13,6 +13,7 @@ dependencies = [
     "curl_cffi>=0.7",
     "pyyaml>=6.0.3",
     "rich>=13.7.0",
+    "mcpager>=0.1.3",
 ]
 
 [project.scripts]

@@ -47,6 +47,19 @@ class Config:
     #     reserve_tokens: 16384 # compact when context_tokens > context_window - reserve
     #     keep_recent_tokens: 20000 # approximate tokens of recent tail kept verbatim
     compact: dict = field(default_factory=dict)
+    # External MCP servers exposed to the model as namespaced tools
+    # (mcp__<server>__<tool>). See tools/mcp.py for entry shapes.
+    #   mcp_servers:
+    #     searxng:
+    #       url: https://search.uzoo.ai/mcp
+    #       auth: {bearer: TOKEN}
+    mcp_servers: dict = field(default_factory=dict)
+    # Config file this object was loaded from (None when built from defaults).
+    # Used by the TUI's /tools toggles to persist `search.enabled` /
+    # `mcp_servers.<name>.enabled` back to disk.
+    path: str | None = None
+    # web_search enable flag merged into `search` (default True). Kept as its
+    # own passthrough line below, mirroring the other reserved keys.
     # Max tool-call rounds before the loop stops and hands back to the user.
     # 0 (default) → the built-in default. A low value silently cuts long
     # multi-step tasks off mid-step; raise it for heavy work.
@@ -80,9 +93,41 @@ class Config:
         cfg.tools = data.get("tools", {}) or {}
         cfg.search = data.get("search", {}) or {}
         cfg.compact = data.get("compact", {}) or {}
+        cfg.mcp_servers = data.get("mcp_servers", {}) or {}
+        cfg.path = str(source) if source else None
         # env overrides
         cfg.api_key = cfg.api_key or os.environ.get("UZOOCODE_API_KEY")
         cfg.base_url = cfg.base_url or os.environ.get("UZOOCODE_BASE_URL", "")
         if not cfg.system_prompt:
             cfg.system_prompt = default_system_prompt()
         return cfg
+
+
+def config_write_path(cfg: Config) -> Path:
+    """Where config toggles (/menu) persist: the loaded source, else the default."""
+    if cfg.path:
+        return Path(cfg.path)
+    if DEFAULT_CONFIG_PATHS:
+        return DEFAULT_CONFIG_PATHS[0]
+    return Path("~/.config/uzoocode/config.yml").expanduser()
+
+
+def _merge(dst: dict, src: dict) -> None:
+    """Deep-merge src into dst, recursing only where both sides are dicts."""
+    for k, v in src.items():
+        if isinstance(v, dict) and isinstance(dst.get(k), dict):
+            _merge(dst[k], v)
+        else:
+            dst[k] = v
+
+
+def update_config(path: Path, updates: dict) -> None:
+    """Merge ``updates`` into an existing YAML config (or a fresh one), in place."""
+    data: dict = {}
+    if path.exists():
+        loaded = yaml.safe_load(path.read_text()) or {}
+        if isinstance(loaded, dict):
+            data = loaded
+    _merge(data, updates)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))

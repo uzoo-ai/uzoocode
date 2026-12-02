@@ -33,6 +33,10 @@ class Provider(Protocol):
 def to_api_messages(messages: list[Message]) -> list[dict]:
     """Serialize internal :class:`Message` objects to the OpenAI wire shape."""
     out: list[dict] = []
+    # tool_call_ids whose assistant call we actually emitted (parseable args).
+    # A tool result whose paired assistant call was dropped as broken is itself
+    # dropped, so we never ship a dangling result that stricter endpoints reject.
+    valid_tool_ids: set[str] = set()
     for m in messages:
         if m.role == "assistant":
             tool_calls = []
@@ -41,26 +45,37 @@ def to_api_messages(messages: list[Message]) -> list[dict]:
                 if isinstance(c, TextContent):
                     text += c.text
                 elif isinstance(c, ToolCall):
+                    if isinstance(c.arguments, dict):
+                        args = json.dumps(c.arguments)
+                    else:
+                        # Raw text is only valid when it already parses as JSON.
+                        # A truncated/broken argument (e.g. `{"new": "`) could
+                        # never execute anyway and makes the endpoint reject the
+                        # whole request (400) — drop the call instead of sending
+                        # the poison verbatim.
+                        try:
+                            json.loads(c.arguments)
+                        except (TypeError, ValueError):
+                            continue
+                        args = c.arguments
                     tool_calls.append(
                         {
                             "id": c.id,
                             "type": "function",
-                            "function": {
-                                "name": c.name,
-                                # dict -> re-encode; raw str is already JSON text.
-                                "arguments": (
-                                    json.dumps(c.arguments)
-                                    if isinstance(c.arguments, dict)
-                                    else c.arguments
-                                ),
-                            },
+                            "function": {"name": c.name, "arguments": args},
                         }
                     )
+                    valid_tool_ids.add(c.id)
             item: dict = {"role": "assistant", "content": text or None}
             if tool_calls:
                 item["tool_calls"] = tool_calls
             out.append(item)
         elif m.role == "tool":
+            if m.tool_call_id not in valid_tool_ids:
+                # The assistant call behind this result was broken/unparseable
+                # and dropped above; its result only echoes that parse error, so
+                # skip the orphan too.
+                continue
             out.append(
                 {"role": "tool", "tool_call_id": m.tool_call_id, "content": m.content}
             )

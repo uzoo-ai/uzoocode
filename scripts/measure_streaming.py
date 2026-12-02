@@ -22,6 +22,7 @@ from uzoocode.agent.agent import Agent
 from uzoocode.ai.models import Models
 from uzoocode.ai.replay import ReplayProvider, read_trace
 from uzoocode.tools import create_coding_registry
+from uzoocode.tools.search import build_search_provider
 from uzoocode.tui.stream_ui import StreamUI
 
 _CHARS_SUDDEN = 64
@@ -64,7 +65,11 @@ def run(trace_path: str) -> int:
     trace_duration = float(rows[-1]["t"])
     provider = ReplayProvider(rows)
     models = Models(provider, default_model="measure")
-    agent_factory = lambda: Agent(models, create_coding_registry("."), system_prompt="")
+    agent_factory = lambda: Agent(
+        models,
+        create_coding_registry(".", search=build_search_provider({})),
+        system_prompt="",
+    )
 
     ui = StreamUI(agent_factory)
     # Headless: suppress step_frame's frame writes (we record lengths ourselves).

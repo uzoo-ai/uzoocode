@@ -10,25 +10,38 @@ from uzoocode.tools.edit import EditTool
 from uzoocode.tools.glob import GlobTool
 from uzoocode.tools.grep import GrepTool
 from uzoocode.tools.read import ReadTool
-from uzoocode.tools.search import WebSearchProvider, WebSearchTool, build_search_provider
+from uzoocode.tools.search import WebSearchProvider, WebSearchTool
 from uzoocode.tools.write import WriteTool
 
 
 def create_coding_tools(cwd: str, search: WebSearchProvider | None = None) -> list[Tool]:
-    """Build the M1 core toolset bound to a working directory."""
-    return [
+    """Build the M1 core toolset bound to a working directory.
+
+    ``search`` is the resolved web-search provider; ``None`` omits the
+    ``web_search`` tool entirely (e.g. ``search.enabled: false`` in config).
+    """
+    tools = [
         ReadTool(cwd),
         WriteTool(cwd),
         EditTool(cwd),
         BashTool(cwd),
         GrepTool(cwd),
         GlobTool(cwd),
-        WebSearchTool(search or build_search_provider({})),
     ]
+    if search is not None:
+        tools.append(WebSearchTool(search))
+    return tools
 
 
-def create_coding_registry(cwd: str, search: WebSearchProvider | None = None) -> ToolRegistry:
-    return ToolRegistry(create_coding_tools(cwd, search=search))
+def create_coding_registry(
+    cwd: str,
+    search: WebSearchProvider | None = None,
+    extra_tools: list[Tool] | None = None,
+) -> ToolRegistry:
+    registry = ToolRegistry(create_coding_tools(cwd, search=search))
+    for t in (extra_tools or []):
+        registry.add(t)
+    return registry
 
 
 def _cap(s: str, limit: int) -> str:

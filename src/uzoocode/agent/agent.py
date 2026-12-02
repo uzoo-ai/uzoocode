@@ -33,6 +33,7 @@ class Agent:
         policy=None,
         unexpected_stop: bool = False,
         judge_model: str = "",
+        mcp_servers: list | None = None,
     ) -> None:
         self.models = models
         self.registry = registry
@@ -40,6 +41,7 @@ class Agent:
         self.turn_limit = turn_limit
         self.max_concurrency = max_concurrency
         self.policy = policy
+        self._mcp_servers = mcp_servers or []
         if unexpected_stop:
             from uzoocode.agent.judge import classify_unexpected_stop
 
@@ -48,6 +50,14 @@ class Agent:
             )
         else:
             self._judge = None
+
+    def close(self) -> None:
+        """Release per-run MCP resources (called when the agent run ends)."""
+        for s in self._mcp_servers:
+            try:
+                s.close()
+            except Exception:
+                logger.debug("close mcp %s failed", s.name, exc_info=True)
 
     def run(
         self,
