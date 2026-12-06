@@ -113,12 +113,26 @@ class Agent:
             # then surface it as an AgentEnd(error) with a message the UI can show.
             logger.exception("agent run failed")
 
+            # A 4xx/5xx from the model endpoint (e.g. vLLM rejecting the
+            # payload) is diagnosed from its response body — httpx's default
+            # repr hides it, so splice it in for the on-screen error line. The
+            # provider raises a transport-agnostic error carrying ``status``
+            # and ``body``; duck-typed so the agent stays provider-agnostic.
+            status = getattr(exc, "status", None)
+            body = getattr(exc, "body", None)
+            if status is not None or body is not None:
+                display_error = (
+                    f"provider error HTTP {status}: {body or '(empty response body)'}"
+                )
+            else:
+                display_error = f"{type(exc).__name__}: {exc}"
+
             sink.emit(
                 AgentEnd(
                     finish_reason="error",
                     turns=0,
                     total_usage=Usage(),
-                    error=f"{type(exc).__name__}: {exc}",
+                    error=display_error,
                 )
             )
             on_done(([], Usage()))

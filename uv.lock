@@ -342,11 +342,14 @@ wheels = [
 
 [[package]]
 name = "mcpager"
-version = "0.1.2"
+version = "0.1.3"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/ae/a7/057a45cf1cd468602240f36ede61f7d1929594b7687d936d9c2a087b81d7/mcpager-0.1.2.tar.gz", hash = "sha256:e1596a9fa14a3159b3a8acff4703fc5214d430977bb880bd8c731c8c221c4d1e", size = 10829, upload-time = "2026-11-29T01:37:43.519Z" }
+dependencies = [
+    { name = "requests" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/33/84/fde0e433fbac766767d689d777b3ec69e81618d9ea5e68f5b9888fdc9c20/mcpager-0.1.3.tar.gz", hash = "sha256:ec323096e402eb65f42023de83e781155dd12018d227575dd93e6b2bed7c5b1c", size = 10807, upload-time = "2026-12-02T07:23:09.274Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e9/6c/7bca1ae5148c8f10acaa4a5df184193ab1d9a64d7f12c1705e25bd4d3992/mcpager-0.1.2-py3-none-any.whl", hash = "sha256:5e02c877056fc3057a4580404dfd6cea118e054d941efbc268f9466b84775603", size = 9104, upload-time = "2026-11-29T01:37:41.969Z" },
+    { url = "https://files.pythonhosted.org/packages/7f/1e/12292e9d483ca8c5ea3b2ffaca0500c03ef67b0e6fe2e15e4c6a93617312/mcpager-0.1.3-py3-none-any.whl", hash = "sha256:fd73abed87b12bba940632caee702a564ee89c45305969f4441df07f0ec06c35", size = 9086, upload-time = "2026-12-02T07:23:07.328Z" },
 ]
 
 [[package]]
@@ -477,7 +480,6 @@ dependencies = [
     { name = "httpx" },
     { name = "mcpager" },
     { name = "pyyaml" },
-    { name = "requests" },
     { name = "rich" },
 ]
 
@@ -485,8 +487,7 @@ dependencies = [
 requires-dist = [
     { name = "curl-cffi", specifier = ">=0.7" },
     { name = "httpx", specifier = ">=0.28.1" },
-    { name = "mcpager", specifier = ">=0.1.2" },
+    { name = "mcpager", specifier = ">=0.1.3" },
     { name = "pyyaml", specifier = ">=6.0.3" },
-    { name = "requests", specifier = ">=2.31" },
     { name = "rich", specifier = ">=13.7.0" },
 ]

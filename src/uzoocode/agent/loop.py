@@ -263,6 +263,8 @@ def run_agent_loop(
     if initial_usage:
         total_usage.prompt_tokens += initial_usage.prompt_tokens
         total_usage.completion_tokens += initial_usage.completion_tokens
+        if initial_usage.cached_tokens is not None:
+            total_usage.cached_tokens = (total_usage.cached_tokens or 0) + initial_usage.cached_tokens
     tool_defs = registry.definitions()
 
     sink.emit(AgentStart(model=models.default_model, turn_limit=turn_limit))
@@ -307,6 +309,9 @@ def run_agent_loop(
         if turn_usage:
             total_usage.prompt_tokens += turn_usage.prompt_tokens
             total_usage.completion_tokens += turn_usage.completion_tokens
+            if turn_usage.cached_tokens is not None:
+                total_usage.cached_tokens = (total_usage.cached_tokens or 0) + turn_usage.cached_tokens
+            total_usage.seen = True
             sink.emit(UsageReport(total_usage))
 
         # Persist thinking alongside text/tool-calls; the provider ignores Thinking

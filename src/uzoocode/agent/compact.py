@@ -107,8 +107,11 @@ def _render_content(content: "list[ToolContent] | str", tool_limit: bool = False
     for c in content:
         if isinstance(c, TextContent):
             parts.append(c.text)
-        elif isinstance(c, Thinking):
-            parts.append(f"[thinking] {c.text}[/thinking]")
+        # Thinking (CoT) is deliberately NOT serialized into the summarization
+        # input: it is transient chain-of-thought, it is stripped from the wire
+        # payload anyway (the provider ignores it), and for a reasoner it is the
+        # bulk of the transcript — feeding it to the summarizer roughly doubles
+        # the prompt and makes /compact much slower for no summary-quality gain.
         elif isinstance(c, ToolCall):
             args = c.arguments
             if isinstance(args, str):
@@ -209,4 +212,9 @@ def compact_transcript(
     if not summary:
         return messages, Usage()
 
-    return [messages[0], Message.system(summary)] + tail, usage
+    # The checkpoint summary is appended as a *user* message right after the
+    # agent system prompt. It must not be a second `system` message: providers
+    # (DeepSeek, OpenAI, …) reject any system message that isn't the very first
+    # message ("System message must be at the beginning"), which would 400 the
+    # resumed session. The system prompt (messages[0]) stays at position 0.
+    return [messages[0], Message.user(summary)] + tail, usage

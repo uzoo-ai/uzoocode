@@ -31,6 +31,20 @@ class _RetryableConnect(Exception):
     """Transient transport failure (DNS/connect) that may succeed on retry."""
 
 
+class ProviderHTTPError(Exception):
+    """Non-retryable HTTP failure carrying the server's response body.
+
+    Prevents the vLLM error message from being lost across httpx's streaming
+    response lifecycle (the ``with client.stream(...)`` block closes the
+    response before the agent layer could read it).
+    """
+
+    def __init__(self, status: int, body: str):
+        self.status = status
+        self.body = body
+        super().__init__(f"HTTP {status}: {body[:500]}")
+
+
 # Cap per-attempt retry sleep so a long DNS-ride-out window doesn't back off too hard.
 _MAX_BACKOFF_S = 2.0
 
@@ -150,7 +164,21 @@ class OpenAICompatProvider:
                 with client.stream(
                     "POST", f"{self.base_url}/chat/completions", headers=headers, json=payload
                 ) as resp:
-                    resp.raise_for_status()
+                    try:
+                        resp.raise_for_status()
+                    except httpx.HTTPStatusError as exc:
+                        # Read the response body NOW, while the stream is open;
+                        # the enclosing `with` blocks close it before the loop/
+                        # agent layer could inspect it. Carry the server's
+                        # reason (e.g. vLLM's 400 message) in a non-retryable,
+                        # transport-agnostic error.
+                        try:
+                            body = exc.response.read().decode(errors="replace").strip()
+                        except Exception:
+                            body = ""
+                        raise ProviderHTTPError(
+                            exc.response.status_code, body
+                        ) from exc
                     yield from self._read_sse(resp.iter_lines())
         except httpx.ConnectError as exc:
             # wraps socket.gaierror EAI_AGAIN (transient DNS) and ConnRefused
@@ -194,9 +222,13 @@ class OpenAICompatProvider:
 
             usage = data.get("usage")
             if usage:
+                details = usage.get("prompt_tokens_details") or {}
                 chunk.usage = Usage(
                     prompt_tokens=usage.get("prompt_tokens", 0),
                     completion_tokens=usage.get("completion_tokens", 0),
+                    # None when the endpoint lacks prompt_tokens_details.
+                    cached_tokens=details.get("cached_tokens"),
+                    seen=True,
                 )
 
             for choice in data.get("choices") or []:

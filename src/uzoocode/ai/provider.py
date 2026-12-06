@@ -37,6 +37,11 @@ def to_api_messages(messages: list[Message]) -> list[dict]:
     # A tool result whose paired assistant call was dropped as broken is itself
     # dropped, so we never ship a dangling result that stricter endpoints reject.
     valid_tool_ids: set[str] = set()
+    # Providers require the system message (if any) to be the very first message
+    # ("System message must be the first message" / DeepSeek: must be at the
+    # beginning). Only the first emitted message may carry role="system"; any
+    # later system message (e.g. a checkpoint summary persisted by an older
+    # /compact) is downgraded to "user" so a resumed session still sends cleanly.
     for m in messages:
         if m.role == "assistant":
             tool_calls = []
@@ -90,5 +95,8 @@ def to_api_messages(messages: list[Message]) -> list[dict]:
             else:
                 out.append({"role": "user", "content": m.content})
         else:  # system
-            out.append({"role": "system", "content": m.content})
+            # Only the first emitted message may be system; later ones (stray
+            # summaries) are sent as user so the payload stays provider-valid.
+            role = "system" if not out else "user"
+            out.append({"role": role, "content": m.content})
     return out

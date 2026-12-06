@@ -381,6 +381,9 @@ def _first_user_text(messages: list[Message]) -> str:
 
 
 def _usage_json(usage: Usage) -> str:
-    return json.dumps(
-        {"prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens}
-    )
+    data = {"prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens}
+    if usage.cached_tokens is not None:
+        data["cached_tokens"] = usage.cached_tokens
+    if usage.seen:
+        data["seen"] = True
+    return json.dumps(data)

@@ -59,11 +59,24 @@ class PrintSink(Sink):
                 )
                 return
             print(
-                f"\n\n── done ({event.finish_reason}, {event.turns} turn(s), "
-                f"{event.total_usage.total_tokens} tokens) ──",
+                f"\n\n── done ({event.finish_reason}, {event.turns} turn(s)) ──",
                 file=self.out,
                 flush=True,
             )
+            if event.total_usage.seen:
+                usage = event.total_usage
+                stats = (
+                    f"{usage.prompt_tokens} prompt / "
+                    f"{usage.completion_tokens} output"
+                )
+                # Cache-hit rate only when the endpoint reported token details.
+                if (
+                    usage.cached_tokens is not None
+                    and usage.prompt_tokens > 0
+                ):
+                    rate = usage.cached_tokens / usage.prompt_tokens * 100
+                    stats += f", cache hit {rate:.1f}%"
+                print(f"  {stats}", file=self.out, flush=True)
 
 
 def run_print(agent: Agent, user_input: str, **run_kwargs):

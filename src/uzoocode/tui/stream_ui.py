@@ -63,6 +63,23 @@ _MAX_TOOL_OUTPUT = 2000
 _CHARS_PER_SECOND = 250
 _MAX_BACKLOG = 1200
 
+# Windows console (msvcrt) function-key scan codes -> the same `(key, ansi)`
+# tokens the POSIX raw reader emits, so picker/autocomplete navigation works
+# identically. These arrive as ``\xe0``/``\x00`` + a single scan-code char on
+# legacy conhost (Windows Terminal / modern conhost prefer VT sequences, which
+# ``_win_vt_or_escape`` handles separately).
+_WIN_FNKEY = {
+    "H": ("key", b"[A"),  # Up
+    "P": ("key", b"[B"),  # Down
+    "K": ("key", b"[D"),  # Left
+    "M": ("key", b"[C"),  # Right
+    "G": ("key", b"[H"),  # Home
+    "O": ("key", b"[F"),  # End
+    "I": ("key", b"[5~"),  # PageUp
+    "Q": ("key", b"[6~"),  # PageDown
+    "S": ("key", b"[3~"),  # Delete
+}
+
 
 # Slash commands available to the command autocomplete popup.
 _SLASH_COMMANDS = [
@@ -1046,10 +1063,22 @@ class StreamUI:
                 )
             else:
                 self._append_line(
-                    f"── готово ({event.finish_reason}, {event.turns} об., "
-                    f"{event.total_usage.total_tokens} ток.)",
+                    f"── готово ({event.finish_reason}, {event.turns} об.)",
                     "bold",
                 )
+                if event.total_usage.seen:
+                    usage = event.total_usage
+                    stats = (
+                        f"{usage.prompt_tokens} prompt / "
+                        f"{usage.completion_tokens} output"
+                    )
+                    if (
+                        usage.cached_tokens is not None
+                        and usage.prompt_tokens > 0
+                    ):
+                        rate = usage.cached_tokens / usage.prompt_tokens * 100
+                        stats += f", кэш {rate:.1f}%"
+                    self._append_line(stats, "dim")
             if self._store is not None and self._session_id is not None:
                 self._store.update_finish_reason(self._session_id, event.finish_reason)
             self._busy = False
@@ -1104,9 +1133,21 @@ class StreamUI:
             import termios
             import tty
         except ImportError:
-            # Windows fallback: blocking line-mode input (no scroll keys).
-            self._input_mode = "line"
-            return None
+            # Windows: no termios. Drive per-char input through msvcrt in a
+            # background thread so the interactive features work — slash
+            # autocomplete, picker arrow navigation, Ctrl+C quit — via the same
+            # token stream the POSIX raw reader produces (not line-mode).
+            try:
+                import msvcrt  # noqa: F401
+            except ImportError:
+                self._input_mode = "line"
+                return None
+            self._input_mode = "raw"
+            # msvcrt reads without echo and doesn't honor bracketed paste, so
+            # there is no input-mode toggle to enable here.
+            th = threading.Thread(target=self._input_reader_win, daemon=True)
+            th.start()
+            return th
         self._input_mode = "raw"
         fd = sys.stdin.fileno()
         import termios
@@ -1221,6 +1262,76 @@ class StreamUI:
                 return ("key", b"O" + c) if c else "escape"
             return "escape"
         return self._read_char(fd, first)
+
+    def _input_reader_win(self) -> None:
+        """Windows raw-input thread: msvcrt.getwch -> the same token stream."""
+        while not self._quit:
+            try:
+                token = self._read_key_win()
+            except (KeyboardInterrupt, EOFError):
+                token = "ctrl_c"
+            except Exception:
+                break
+            if token is None:
+                continue
+            self._input_q.put(token)
+            if token == "ctrl_c":
+                break
+
+    def _read_key_win(self):
+        """Decode one Windows console key press (msvcrt) to a TUI token.
+
+        Handles both console flavors: legacy conhost reports function keys as
+        ``\xe0``/``\x00`` plus a scan-code char; Windows Terminal / modern
+        conhost with virtual-terminal input report them as ``\x1b[<letter>``
+        sequences. msvcrt echoes nothing, so the re-rendered frame stays the
+        only visible copy of input (matching POSIX raw mode).
+        """
+        import msvcrt
+
+        ch = msvcrt.getwch()
+        if ch == "\x03":
+            return "ctrl_c"  # Ctrl+C (also caught above if delivered as a signal)
+        if ch in ("\r", "\n"):
+            return "enter"
+        if ch in ("\x08", "\x7f"):
+            return "backspace"
+        if ch == "\t":
+            return ("char", "\t")  # _process_input routes Tab to _autocomplete
+        if ch in ("\xe0", "\x00"):
+            # Legacy function-key prefix: the scan code follows immediately.
+            return _WIN_FNKEY.get(msvcrt.getwch())
+        if ch == "\x1b":
+            return self._win_vt_or_escape()
+        return ("char", ch)  # printable incl. multi-byte Unicode (e.g. Cyrillic)
+
+    def _win_vt_or_escape(self):
+        """A lone ESC key, or a VT key sequence (Windows Terminal arrows)."""
+        import msvcrt
+
+        if not msvcrt.kbhit():
+            return "escape"
+        if msvcrt.getwch() != "[":
+            return None
+        buf = ""
+        while msvcrt.kbhit():
+            c = msvcrt.getwch()
+            buf += c
+            if c in "ABCDHF":
+                key = {
+                    "A": "[A", "B": "[B", "C": "[C",
+                    "D": "[D", "H": "[H", "F": "[F",
+                }[c]
+                return ("key", key.encode())
+            if c == "~":
+                for seq, token in (("5", b"[5~"), ("6", b"[6~"), ("3", b"[3~")):
+                    if seq in buf:
+                        return ("key", token)
+                return None
+            if c not in "0123456789;":
+                return None
+        return ("key", buf.encode()) if buf else None
+
 
     def _read_paste(self, fd: int):
         """Read a bracketed-paste payload (already past the \\x1b[200~ prefix)
@@ -2028,15 +2139,20 @@ def run_tui(
     compact: dict | None = None,
     cfg=None,
 ) -> None:
-    asyncio.run(
-        StreamUI(
-            agent_factory,
-            store=store,
-            cwd=cwd,
-            resume=resume,
-            policy=policy,
-            context_window=context_window,
-            compact=compact,
-            cfg=cfg,
-        ).run()
-    )
+    try:
+        asyncio.run(
+            StreamUI(
+                agent_factory,
+                store=store,
+                cwd=cwd,
+                resume=resume,
+                policy=policy,
+                context_window=context_window,
+                compact=compact,
+                cfg=cfg,
+            ).run()
+        )
+    except KeyboardInterrupt:
+        # A residual/non-raw Ctrl+C that escaped the reader: exit cleanly with
+        # no traceback (run()'s finally already restored the terminal).
+        return
