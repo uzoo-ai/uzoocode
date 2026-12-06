@@ -94,6 +94,12 @@ class Message:
 class Usage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    # Cached prompt tokens (``prompt_tokens_details.cached_tokens``); None when
+    # the endpoint did not report prompt token details. Used for cache-hit rate.
+    cached_tokens: int | None = None
+    # True once a provider actually reported usage for the stream (so callers
+    # can distinguish "no usage in the response" from a zero-token request).
+    seen: bool = False
 
     @property
     def total_tokens(self) -> int:
