@@ -16,9 +16,11 @@ streaming. Per the project decisions:
 
 from __future__ import annotations
 
+import email.utils
 import json
 import socket
 import time
+from datetime import datetime, timezone
 from typing import Any, Iterator
 
 import httpx
@@ -29,6 +31,24 @@ from uzoocode.ai.types import Message, StreamChunk, ToolCall, Usage
 
 class _RetryableConnect(Exception):
     """Transient transport failure (DNS/connect) that may succeed on retry."""
+
+
+class _Retryable429(Exception):
+    """HTTP 429 (rate limited) received before any chunk streamed.
+
+    Carries the server's ``Retry-After`` delay (seconds) when provided so the
+    caller can wait it out; ``None`` when absent (fall back to backoff).
+    """
+
+    def __init__(self, *, body: str, retry_after: float | None):
+        self.body = body
+        self.retry_after = retry_after
+        detail = (
+            f"retry after {retry_after:g}s"
+            if retry_after is not None
+            else "no Retry-After (backing off)"
+        )
+        super().__init__(f"HTTP 429 rate limited: {detail} {body[:500]}".strip())
 
 
 class ProviderHTTPError(Exception):
@@ -47,6 +67,30 @@ class ProviderHTTPError(Exception):
 
 # Cap per-attempt retry sleep so a long DNS-ride-out window doesn't back off too hard.
 _MAX_BACKOFF_S = 2.0
+
+# Upper bound on a server-supplied Retry-After delay; a pathological value
+# (e.g. a day) shouldn't hang the run, and repeated 429s are covered by
+# max_attempts anyway.
+_MAX_RETRY_AFTER_S = 60.0
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """Return the Retry-After delay in seconds, or None when unparseable.
+
+    Handles both RFC 9110 forms: ``delay-seconds`` (integer) and an
+    ``HTTP-date`` (delay until that instant; past dates clamp to zero).
+    """
+    if not value:
+        return None
+    value = value.strip()
+    if value.isdigit():
+        return float(value)
+    try:
+        parsed = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    delay = (parsed - datetime.now(timezone.utc)).total_seconds()
+    return max(0.0, delay)
 
 
 class OpenAICompatProvider:
@@ -111,6 +155,19 @@ class OpenAICompatProvider:
                     produced = True
                     yield chunk
                 return
+            except _Retryable429 as exc:
+                # Rate limited (HTTP 429) before streaming began; retrying is
+                # safe (nothing was streamed). Wait out the server's
+                # Retry-After when given, else exponential backoff, and give up
+                # only after the generic attempt cap.
+                if produced:
+                    raise RuntimeError(f"provider request failed: {exc}") from exc
+                if attempt >= self.max_attempts:
+                    raise RuntimeError(f"provider request failed: {exc}") from exc
+                if exc.retry_after is not None:
+                    time.sleep(min(exc.retry_after, _MAX_RETRY_AFTER_S))
+                else:
+                    time.sleep(min(self.retry_backoff * attempt, _MAX_BACKOFF_S))
             except _RetryableConnect as exc:
                 if produced:
                     raise RuntimeError(f"provider request failed: {exc}") from exc
@@ -176,6 +233,15 @@ class OpenAICompatProvider:
                             body = exc.response.read().decode(errors="replace").strip()
                         except Exception:
                             body = ""
+                        if exc.response.status_code == 429:
+                            # Rate limited: 429 always arrives before streaming
+                            # starts, so retrying cannot duplicate streamed
+                            # text. Honor Retry-After when present; the caller
+                            # backs off otherwise.
+                            retry_after = _parse_retry_after(
+                                exc.response.headers.get("Retry-After")
+                            )
+                            raise _Retryable429(body=body, retry_after=retry_after) from exc
                         raise ProviderHTTPError(
                             exc.response.status_code, body
                         ) from exc
