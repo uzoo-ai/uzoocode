@@ -205,8 +205,18 @@ class StreamUI:
         self._thinking = ""
         self._answer = ""
         self._status: str = ""
+        # Always-visible context indicator (tokens + fill % of _context_window).
+        # Cached by _base_messages identity — the loop copies the transcript and
+        # reassigns _base_messages only after each run / load / compaction.
+        self._ctx_label: str = "контекст 0 ток. · 0.0% / n/a"
+        self._ctx_sig: tuple | None = None
         self._model: str = ""
         self._prompt = ""
+        # Text-edit caret (insertion index into `_prompt`) for Left/Right/Home/
+        # End navigation like a normal terminal. `_cursor_visible` tracks the
+        # hardware cursor (hidden while busy/streaming to avoid blinking).
+        self._cursor = 0
+        self._cursor_visible: bool | None = None
         # Waiting-indicator state: while the agent is busy but nothing is
         # streaming (initial API round-trip, a tool running in the background),
         # the status line animates a Rich spinner so the quiet period reads as
@@ -459,12 +469,14 @@ class StreamUI:
     def _footer(self) -> Text:
         f = Text()
         f.append(f"> {self._prompt}")
+        f.append("\n" + self._context_label())
         if self._status:
             f.append("\n" + self._status)
         return f
 
     def _footer_rows(self) -> int:
-        """Terminal rows the current footer occupies (blank + wrapped prompt + status).
+        """Terminal rows the current footer occupies (blank + prompt + context +
+        optional status).
 
         The prompt can wrap past the right edge; the flow renderer must know the
         real height to reposition before redrawing, else long input duplicates.
@@ -475,6 +487,7 @@ class StreamUI:
         width = max(1, self._console.width)
         rows = 1  # blank separator row
         rows += self._line_rows(self._prompt, "> ")
+        rows += self._line_rows(self._context_label(), "")
         if self._status:
             rows += self._line_rows(self._status, "")
         return rows
@@ -510,7 +523,7 @@ class StreamUI:
         # the frame never overflows the viewport — an overflow would make the
         # terminal scroll each frame and pile the same text into scrollback
         # (duplicated text when scrolling up with the native scrollbar).
-        footer_rows = 1 + (1 if self._status else 0)
+        footer_rows = 1 + (1 if self._status else 0) + 1  # prompt + status + context
         avail = max(0, height - footer_rows - 1)  # 1 blank separator row
         width = max(1, self._console.width)
         segs = list(body.split("\n"))
@@ -787,7 +800,7 @@ class StreamUI:
         if self._flow_started and not self._force_full and not self._needs_flush():
             return
         rows = self._body_terminal_rows(True)
-        footer = (self._prompt, self._status)
+        footer = (self._render_prompt(), self._status, self._context_label())
 
         # In-app scrollback: when the user has scrolled up (PageUp/Home/↑/wheel),
         # window the full in-memory transcript honoring `_scroll` with the footer
@@ -801,6 +814,7 @@ class StreamUI:
             file.write("\x1b[H\r\x1b[J")
             file.write(self._flow_scroll_text(rows, footer))
             file.flush()
+            self._sync_cursor(file)
             self._emitted_rows = rows
             self._emitted_footer = footer
             self._emitted_footer_h = self._footer_rows()
@@ -819,6 +833,7 @@ class StreamUI:
             file.write("\x1b[H\r\x1b[J")
             file.write(self._flow_scroll_text(rows, footer))
             file.flush()
+            self._sync_cursor(file)
             self._emitted_rows = rows
             self._emitted_footer = footer
             self._emitted_footer_h = self._footer_rows()
@@ -839,9 +854,10 @@ class StreamUI:
         file = self._console.file
         text = "".join(r + "\n" for r in rows[k:])
         text += "\n"
-        text += f"> {self._prompt}"
-        if self._status:
-            text += "\n" + self._status
+        text += f"> {footer[0]}"
+        text += "\n" + footer[2]  # context bar, always visible
+        if footer[1]:
+            text += "\n" + footer[1]
         if self._force_full:
             # Modal switch (picker open/close): redraw the whole visible screen.
             file.write("\x1b[H\r\x1b[J")
@@ -861,6 +877,7 @@ class StreamUI:
             file.write("\r\x1b[J")
         file.write(text)
         file.flush()
+        self._sync_cursor(file)
         self._emitted_rows = rows
         self._emitted_footer = footer
         self._emitted_footer_h = self._footer_rows()
@@ -887,9 +904,10 @@ class StreamUI:
         window = rows[start:end]
         text = "".join(r + "\n" for r in window)
         text += "\n"
-        text += f"> {self._prompt}"
-        if self._status:
-            text += "\n" + self._status
+        text += f"> {footer[0]}"
+        text += "\n" + footer[2]
+        if footer[1]:
+            text += "\n" + footer[1]
         return text
 
     # ---------------------------------------------------------- commit -----
@@ -967,20 +985,35 @@ class StreamUI:
     def _set_status(self, model: str | None = None) -> None:
         # While an approval is awaiting a decision, the approve/deny prompt owns
         # the status line — don't let event-driven model/usage updates clobber it.
+        # Model name only; the context length/fill live on their own pinned footer
+        # line (_context_label) so they stay visible regardless of the transient
+        # status (spinner, approval prompt, …).
         if self._awaiting is not None:
             return
-        bits = ""
-        if model:
-            bits += model
-        if self._context_window > 0:
-            pct = self._context_tokens() / self._context_window * 100
-            if bits:
-                bits += "   "
-            bits += f"{pct:.1f}% / {self._context_window // 1000}k"
-            if self._compact_auto:
-                bits += " (auto)"
-        self._status = bits
+        self._status = model or ""
         self._dirty = True
+
+    def _context_label(self) -> str:
+        """Always-visible ``context <tokens> · <pct>% / <window>k`` footer line.
+
+        Recomputed only when ``_base_messages`` is replaced (after a run, on
+        load/compaction) — the loop copies the transcript, so the identity stays
+        stable during a run and the full-token scan is cached, not per-frame."""
+        sig = (id(self._base_messages), bool(self._compact_auto))
+        if sig == self._ctx_sig and self._ctx_label:
+            return self._ctx_label
+        self._ctx_sig = sig
+        if self._context_window <= 0:
+            self._ctx_label = "контекст: n/a"
+        else:
+            tok = self._context_tokens()
+            pct = tok / self._context_window * 100
+            label = f"контекст {tok:,} ток. · {pct:.1f}% / {self._context_window // 1000}k"
+            if self._compact_auto:
+                label += " (auto)"
+            self._ctx_label = label
+            self._dirty = True
+        return self._ctx_label
 
     def _spinner_glyph(self) -> str:
         """Current spinner frame (plain text) for the waiting status line."""
@@ -996,6 +1029,30 @@ class StreamUI:
             return gly[int(self._spinner_elapsed * 10) % len(gly)]
         return gly.render(self._spinner_elapsed).plain
 
+    def _render_prompt(self) -> str:
+        """Prompt text for the footer. When the caret is pulled back from the
+        end it's drawn as a reverse-video block (the hardware cursor hides in
+        that state); at the end the plain text + visible cursor are used."""
+        p = self._prompt
+        i = self._cursor
+        if i < len(p):
+            return p[:i] + "\x1b[7m" + p[i] + "\x1b[0m" + p[i + 1:]
+        return p
+
+    def _sync_cursor(self, file) -> None:
+        """Show the hardware cursor only while idle at the end of the prompt
+        (editing); hide it during streaming/waiting so it doesn't blink or get
+        dragged by the in-place redraw on Windows conhost."""
+        use = (
+            not self._busy
+            and self._awaiting is None
+            and self._picker is None
+            and self._cursor == len(self._prompt)
+        )
+        if use != self._cursor_visible:
+            file.write("\x1b[?25h" if use else "\x1b[?25l")
+            self._cursor_visible = use
+
     def _tick_spinner(self) -> None:
         """Animate the status line while the agent is busy but no text is
         streaming, so a quiet wait (initial API round-trip, a backgrounded
@@ -1004,6 +1061,7 @@ class StreamUI:
         waiting = (
             self._busy
             and not (self._pending_t or self._pending_a)
+            and not (self._thinking or self._answer)
             and self._awaiting is None
             and self._picker is None
         )
@@ -1386,27 +1444,26 @@ class StreamUI:
 
     def _read_paste(self, fd: int):
         """Read a bracketed-paste payload (already past the \\x1b[200~ prefix)
-        until the \\x1b[201~ terminator; return a ('paste', text) token."""
+        until the \\x1b[201~ terminator; return a ('paste', text) token.
+
+        Reads in chunks gated by ``select``: a tight one-byte-at-a-time loop
+        double-delivers buffered data on some terminal backends (WSL2 ptys),
+        which pasted text twice."""
         import os as _os
+        import select as _sel
 
         end = b"\x1b[201~"
         buf = b""
-        raw = b""
-        while True:
-            ch = _os.read(fd, 1)
-            if not ch:
+        while end not in buf:
+            ready, _, _ = _sel.select([fd], [], [], 0.1)
+            if not ready:
                 break
-            buf += ch
-            idx = buf.find(end)
-            if idx >= 0:
-                raw += buf[:idx]
+            chunk = _os.read(fd, 4096)
+            if not chunk:
                 break
-            if buf.endswith(b"\r\n"):  # keep the accumulator bounded
-                raw += buf[:-2]
-                buf = b""
-        if buf:  # unterminated leftover
-            raw += buf
-        text = raw.decode("utf-8", "replace")
+            buf += chunk
+        idx = buf.find(end)
+        text = (buf[:idx] if idx >= 0 else buf).decode("utf-8", "replace")
         return ("paste", text.replace("\r\n", "\n").replace("\r", "\n"))
 
     @staticmethod
@@ -1491,17 +1548,22 @@ class StreamUI:
                     name = self._ac_items[self._ac_idx]
                     self._ac_items = None
                     self._prompt = ""
+                    self._cursor = 0
                     self._dirty = True
                     self.submit("/" + name)
                 else:
                     self.submit(self._prompt)
                     self._prompt = ""
+                    self._cursor = 0
                     self._dirty = True
             elif token == "backspace":
                 if self._picker is not None:
                     self._close_picker()
                 else:
-                    self._prompt = self._prompt[:-1]
+                    i = self._cursor
+                    if i > 0:
+                        self._prompt = self._prompt[: i - 1] + self._prompt[i:]
+                        self._cursor = i - 1
                     self._update_ac()
                     self._dirty = True
             elif token == "escape":
@@ -1526,7 +1588,9 @@ class StreamUI:
                     self._scroll = max(0, self._scroll + token[1])
                 self._dirty = True
             elif isinstance(token, tuple) and token[0] == "paste":
-                self._prompt += token[1]
+                i = self._cursor
+                self._prompt = self._prompt[:i] + token[1] + self._prompt[i:]
+                self._cursor = i + len(token[1])
                 self._update_ac()
                 self._dirty = True
             elif isinstance(token, tuple) and token[0] == "char":
@@ -1534,7 +1598,9 @@ class StreamUI:
                 if ch == "\t":
                     self._autocomplete()
                 else:
-                    self._prompt += ch
+                    i = self._cursor
+                    self._prompt = self._prompt[:i] + ch + self._prompt[i:]
+                    self._cursor = i + len(ch)
                     self._update_ac()
                     self._dirty = True
 
@@ -1632,6 +1698,7 @@ class StreamUI:
             return
         name = self._ac_items[self._ac_idx]
         self._prompt = f"/{name} "
+        self._cursor = len(self._prompt)
         self._ac_items = None
         self._dirty = True
 
@@ -1645,6 +1712,7 @@ class StreamUI:
         for cmd in ("/resume", "/allow"):
             if cmd.startswith(self._prompt) and not self._prompt == cmd:
                 self._prompt = cmd + " "
+                self._cursor = len(self._prompt)
                 self._dirty = True
                 return
 
@@ -1653,14 +1721,28 @@ class StreamUI:
             self._scroll += 1
         elif seq == b"[B":  # Down
             self._scroll = max(0, self._scroll - 1)
+        elif seq == b"[C":  # Right -> move caret forward
+            self._cursor = min(len(self._prompt), self._cursor + 1)
+            self._dirty = True
+        elif seq == b"[D":  # Left -> move caret back
+            self._cursor = max(0, self._cursor - 1)
+            self._dirty = True
+        elif seq in (b"[H", b"[1~", b"OH"):  # Home -> prompt start (or scroll top)
+            if self._scroll == 0:
+                self._cursor = 0
+            else:
+                self._scroll = 10**6
+            self._dirty = True
+        elif seq in (b"[F", b"[4~", b"OF"):  # End -> prompt end (or scroll latest)
+            if self._scroll == 0:
+                self._cursor = len(self._prompt)
+            else:
+                self._scroll = 0
+            self._dirty = True
         elif seq == b"[5~":  # PageUp
             self._scroll += 10
         elif seq == b"[6~":  # PageDown
             self._scroll = max(0, self._scroll - 10)
-        elif seq in (b"[H", b"[1~", b"OH"):  # Home -> top
-            self._scroll = 10**6
-        elif seq in (b"[F", b"[4~", b"OF"):  # End -> latest
-            self._scroll = 0
 
     def _approval_scroll_move(self, seq: bytes) -> None:
         """Scroll the overflowing approval diff window (modal-visible keys).
@@ -1843,6 +1925,7 @@ class StreamUI:
         self._pick_kind = "sessions"
         self._pick_idx = 0
         self._prompt = ""
+        self._cursor = 0
         self._force_full = True
         self._dirty = True
 
@@ -1866,6 +1949,7 @@ class StreamUI:
         self._pick_kind = "tools"
         self._pick_idx = 0
         self._prompt = ""
+        self._cursor = 0
         self._force_full = True
         self._dirty = True
 
@@ -1973,6 +2057,7 @@ class StreamUI:
         self._pick_kind = "presets"
         self._pick_idx = cur
         self._prompt = ""
+        self._cursor = 0
         self._force_full = True
         self._dirty = True
 
