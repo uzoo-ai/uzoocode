@@ -18,7 +18,7 @@ Terminal coding agent (pi-inspired) in Python.
 
 ## Usage
 
-Configure `~/.config/uzoocode/config.yml`:
+Configure `~/.uzoo/config.yml`:
 
 ```yaml
 base_url: https://host/v1

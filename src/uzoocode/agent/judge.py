@@ -93,7 +93,7 @@ def classify_unexpected_stop(
 
     Returns a :class:`JudgeVerdict`: ``verdict`` True (unexpected stop → retry),
     False (genuine completion), or None (judge call failed → caller should NOT
-    retry). Every call is WARNING-logged (verdict + raw answer + message tail)
+    retry). Every call is DEBUG-logged (verdict + raw answer + message tail)
     so a misclassification can be reconstructed.
     """
     question = _UNEXPECTED_STOP_QUESTION.format(message=message[:_MAX_MESSAGE_CHARS])
@@ -119,7 +119,7 @@ def classify_unexpected_stop(
         )
         return JudgeVerdict(verdict=None, answer="", question=question_full)
     verdict = _parse_verdict(text)
-    logger.warning(
+    logger.debug(
         "judge.unexpected_stop verdict=%s message_tail=%r answer=%r",
         verdict, message[-200:], text[-200:],
     )

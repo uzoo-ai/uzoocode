@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from typing import Any
 
 from rich.console import Console
 from rich.segment import Segments
@@ -204,7 +205,17 @@ class StreamUI:
         self._thinking = ""
         self._answer = ""
         self._status: str = ""
+        self._model: str = ""
         self._prompt = ""
+        # Waiting-indicator state: while the agent is busy but nothing is
+        # streaming (initial API round-trip, a tool running in the background),
+        # the status line animates a Rich spinner so the quiet period reads as
+        # activity instead of a hang.
+        self._active_tool: str | None = None
+        self._active_tools = 0
+        self._spinner: Any = None
+        self._spinner_elapsed = 0.0
+        self._spinner_active = False
         # Lines scrolled up from the bottom; 0 = latest (bottom-aligned).
         self._scroll = 0
         # True while the viewport is showing an in-app scrollback window (as
@@ -772,6 +783,7 @@ class StreamUI:
         erasing of content above, no misalignment."""
         self.drain_nowait()
         self.reveal()
+        self._tick_spinner()
         if self._flow_started and not self._force_full and not self._needs_flush():
             return
         rows = self._body_terminal_rows(True)
@@ -970,6 +982,49 @@ class StreamUI:
         self._status = bits
         self._dirty = True
 
+    def _spinner_glyph(self) -> str:
+        """Current spinner frame (plain text) for the waiting status line."""
+        if self._spinner is None:
+            try:
+                from rich.spinner import Spinner
+
+                self._spinner = Spinner("dots", style="yellow")
+            except ImportError:
+                self._spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+        gly = self._spinner
+        if isinstance(gly, str):
+            return gly[int(self._spinner_elapsed * 10) % len(gly)]
+        return gly.render(self._spinner_elapsed).plain
+
+    def _tick_spinner(self) -> None:
+        """Animate the status line while the agent is busy but no text is
+        streaming, so a quiet wait (initial API round-trip, a backgrounded
+        tool) reads as activity instead of a hang. Gated on ``_active_tools``
+        to name the specific tool awaited; otherwise it's the model reply."""
+        waiting = (
+            self._busy
+            and not (self._pending_t or self._pending_a)
+            and self._awaiting is None
+            and self._picker is None
+        )
+        if self._spinner_active and not waiting:
+            # The wait ended (streaming resumed / run finished): drop the
+            # still-label once and restore the usage status line.
+            self._spinner_active = False
+            self._set_status(model=self._model)
+            return
+        if not waiting:
+            return
+        self._spinner_active = True
+        self._spinner_elapsed += _FRAME_S
+        glyph = self._spinner_glyph()
+        if self._active_tool:
+            label = f"ждём результат {self._active_tool}…"
+        else:
+            label = "ждём ответ модели…"
+        self._status = f"{glyph} {label}"
+        self._dirty = True
+
     def _context_tokens(self) -> int:
         return sum(estimate_tokens(m) for m in (self._base_messages or []))
 
@@ -978,6 +1033,7 @@ class StreamUI:
     def _on_event(self, event) -> None:
         if isinstance(event, AgentStart):
             self._set_status(model=event.model or "(default)")
+            self._model = event.model or ""
             self._append_line(f"── модель: {event.model or '(default)'} ──", "bold cyan")
         elif isinstance(event, TurnStart):
             self._append_line(f"── оборот {event.turn} ──", "dim")
@@ -989,6 +1045,8 @@ class StreamUI:
             self._dirty = True
         elif isinstance(event, ToolExecutionStart):
             self._commit_live()
+            self._active_tool = event.name
+            self._active_tools += 1
             desc = format_tool_call(event.name, event.arguments)
             if len(desc) > _MAX_TOOL_ARGS:
                 desc = desc[:_MAX_TOOL_ARGS] + "..."
@@ -996,6 +1054,9 @@ class StreamUI:
             self._dirty = True
         elif isinstance(event, ToolExecutionEnd):
             mark = "ok" if not event.is_error else "error"
+            self._active_tools = max(0, self._active_tools - 1)
+            if not self._active_tools:
+                self._active_tool = None
             self._append_line(f"  └─ [{mark}] ({event.duration_s:.2f}s)", "dim")
             self._append_tool_body(event.result, event.metadata, "red" if event.is_error else "dim")
         elif isinstance(event, UsageReport):
@@ -1004,17 +1065,8 @@ class StreamUI:
             if self._store is not None and self._session_id is not None:
                 self._store.update_usage(self._session_id, event.usage)
         elif isinstance(event, JudgeResult):
-            verdict = {True: "да (стоп без действия)", False: "нет", None: "сбой"}.get(
-                event.verdict, str(event.verdict)
-            )
-            ans = (event.answer or "").strip().replace("\n", " ")
-            label = f"⚖ judge: {verdict}"
-            if ans:
-                label += f" → «{ans[:80]}»"
-            if event.verdict is True:
-                tail = (event.message_tail or "").strip().replace("\n", " ")
-                label += f" · «{tail[-80:]}»"
-            self._append_line(label, "dim")
+            # The judge verdict is internal bookkeeping — persist it but never
+            # surface it as a transcript row (it would spam "⚖ judge: …").
             if self._store is not None and self._session_id is not None:
                 self._store.record_judge(
                     self._session_id,
@@ -1023,7 +1075,6 @@ class StreamUI:
                     event.message_tail,
                     event.question,
                 )
-            self._dirty = True
         elif isinstance(event, MessageCommitted):
             # Incremental persistence: each finalized message batch is written as
             # soon as it completes, so quitting mid-run only ever loses the

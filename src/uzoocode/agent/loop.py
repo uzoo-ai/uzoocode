@@ -370,7 +370,7 @@ def run_agent_loop(
                     question=judge_question,
                 )
             )
-            logger.warning(
+            logger.debug(
                 "loop turn %d: unexpected-stop promise_signal=%s judge_verdict=%s "
                 "answer=%r -> %s",
                 turn, promise_signal, judge_verdict, judge_answer[-200:] or "",

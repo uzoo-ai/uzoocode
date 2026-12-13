@@ -20,7 +20,7 @@ def default_system_prompt() -> str:
 
 DEFAULT_CONFIG_PATHS = [
     Path(os.environ.get("UZOOCODE_CONFIG", "")) if os.environ.get("UZOOCODE_CONFIG") else None,
-    Path(os.environ.get("XDG_CONFIG_HOME", "~/.config")) / "uzoocode" / "config.yml",
+    Path("~/.uzoo/config.yml"),
 ]
 DEFAULT_CONFIG_PATHS = [p.expanduser() for p in DEFAULT_CONFIG_PATHS if p]
 
@@ -109,7 +109,7 @@ def config_write_path(cfg: Config) -> Path:
         return Path(cfg.path)
     if DEFAULT_CONFIG_PATHS:
         return DEFAULT_CONFIG_PATHS[0]
-    return Path("~/.config/uzoocode/config.yml").expanduser()
+    return Path("~/.uzoo/config.yml").expanduser()
 
 
 def _merge(dst: dict, src: dict) -> None:
