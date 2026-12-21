@@ -124,7 +124,7 @@ class OpenAICompatProvider:
         self.extra_body = extra_body or {}
         self.max_attempts = max_attempts
         self.retry_backoff = retry_backoff
-        # WSL2's resolver proxy (10.255.255.254) can stall for 10+ seconds and
+        # DNS resolver proxy can stall for 10+ seconds and
         # return EAI_AGAIN before a hit; each failed attempt already pays that
         # cost. Ride the failures out over a real window (~60s ~ 5 attempts)
         # rather than the generic connect-failure attempt cap, so a flaky proxy

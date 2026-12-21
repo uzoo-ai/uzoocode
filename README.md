@@ -13,35 +13,58 @@ and you watch everything live in a terminal UI or one-shot print mode.
 
 ## Install
 
-From a checkout:
+Recommended — globally via [pipx](https://pipx.pypa.io):
+
+```
+pipx install uzoocode
+```
+
+This provides the `uzoo` command.
+
+From a checkout (development):
 
 ```
 uv sync
 ```
 
-This provides the `uzoo` console script. From a repo checkout, run it via
-`uv run uzoo ...`.
+Run it via `uv run uzoo ...`.
 
 ## Quickstart
 
-Configure `~/.uzoo/config.yml`:
+Configure `~/.uzoo/config.yml` for your provider. For example:
+
+**Immers Cloud:**
 
 ```yaml
-base_url: https://host/v1
+base_url: https://chat.immers.cloud/v1/endpoints/generate
 api_key: <key>
-model: <model>
+model: deepseek-v4-flash-0731
+context_window: 256000
+extra_body:
+  enable_thinking: true
+  reasoning_effort: high
 ```
+
+**OpenAI:**
+
+```yaml
+base_url: https://api.openai.com/v1
+api_key: <key>
+model: gpt-5.2
+```
+
+Then run:
 
 One-shot (print mode):
 
 ```
-uv run uzoo "list the .py files in src/"
+uzoo "list the .py files in src/"
 ```
 
 Interactive TUI:
 
 ```
-uv run uzoo -i
+uzoo -i
 ```
 
 ## CLI
@@ -94,10 +117,12 @@ issues.
 
 - Business logic (agent loop, tool execution) on **threads** — no asyncio
   outside the TUI layer.
-- Provider seam injects a `StreamFn`; the loop is transport-agnostic.
+- The agent loop only calls a `models.stream(...)` facade; any backend
+  implementing the `Provider` protocol (OpenAI-compatible, Anthropic, test
+  fakes) plugs in without touching the loop.
 - Token accounting purely from the endpoint's `usage` field
   (`stream_options.include_usage`).
-- OpenAI-compatible wire (targets vLLM), `Authorization: Bearer`.
+- OpenAI-compatible wire, `Authorization: Bearer`.
 - Session storage is SQLite (WAL), packaged as a single binary via
   PyInstaller (packaging is on the roadmap).
 
