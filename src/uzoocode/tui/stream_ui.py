@@ -182,9 +182,11 @@ class StreamUI:
         # Follow-up comment typed while an approval is pending; Enter submits it
         # as a deny-with-reason (delivered to the model via the tool result).
         self._approval_comment = ""
-        # Scroll offset (leading row index) into the approval diff modal when it
-        # overflows the viewport; ↑/↓/PgUp/PgDn/Home/End scroll the diff window.
-        self._approval_scroll = 0
+        # Scroll offset (rows below the diff bottom) into the approval diff
+        # modal when it overflows the viewport; ↑/↓/PgUp/PgDn/Home/End scroll
+        # the diff window. A negative sentinel (unset) means "open anchored at
+        # the diff's bottom" — see _window_approval_rows.
+        self._approval_scroll = -1
         self._session_id: str | None = None
         self._base_messages: list | None = None
         self._cum_usage = Usage()
@@ -251,9 +253,22 @@ class StreamUI:
         self._input_mode = "none"
         self._termios_old = None
         self._mouse_on = False
-        # Flow-renderer state: which body rows and footer were physically written.
+        # Flow-renderer state: which body rows and footer were physically
+        # written. `_emitted_modal` marks a frame drawn with the approval
+        # modal open (transcript windowed, bottom-anchored): swapping back to
+        # the transcript must not run the modal's rows through the incremental
+        # common-prefix rewrite.
         self._emitted_rows: list[str] = []
         self._emitted_footer = ("", "")
+        self._emitted_modal = False
+        # One-shot guard: `_flow_modal_frame` (approval modal, in-app
+        # scrollback, swap back to the bottom) arms this so the NEXT frame
+        # that reaches the incremental append path is itself an in-place
+        # viewport redraw. Appending at the screen-bottom cursor after a
+        # full redraw would native-scroll the screen (the reported "scroll
+        # on approve"); the redraw below consumes the flag, so later appends
+        # behave exactly as before.
+        self._post_modal_frame = False
         # Actual terminal row count of the last-written footer (prompt may wrap
         # across several lines); used to reposition before the next redraw.
         self._emitted_footer_h = 0
@@ -263,6 +278,7 @@ class StreamUI:
         self._last_visible = ("", "")
         self._last_prompt: str | None = None
         self._last_status = ""
+        self._last_approval_scroll = -1
         self._last_scroll = 0
         # Incremental fold cache: folded rows for the committed transcript
         # lines. `_lines` only ever grows by append (never mutates in place),
@@ -553,6 +569,7 @@ class StreamUI:
             or self._prompt != self._last_prompt
             or self._status != self._last_status
             or self._scroll != self._last_scroll
+            or self._approval_scroll != self._last_approval_scroll
         )
 
     def _mark_flushed(self) -> None:
@@ -560,6 +577,7 @@ class StreamUI:
         self._last_prompt = self._prompt
         self._last_status = self._status
         self._last_scroll = self._scroll
+        self._last_approval_scroll = self._approval_scroll
         # Keep frames coming until the pending buffer is fully drained.
         self._dirty = bool(self._pending_t or self._pending_a)
 
@@ -755,7 +773,9 @@ class StreamUI:
         self, header: list[str], diff: list[str], comment: list[str], capacity: int
     ) -> list[str]:
         """Keep the modal header (top) and deny-comment (bottom) pinned; scroll
-        only the diff window in between, honoring ``_approval_scroll``.
+        only the diff window in between, honoring ``_approval_scroll`` (rows
+        below the diff's bottom; negative sentinel = open anchored at the
+        bottom, clamped below).
 
         Up/down hint rows appear when the diff is scrolled; the stored offset is
         clamped back after windowing so overscroll at either end can't
@@ -764,8 +784,11 @@ class StreamUI:
         avail = max(1, capacity - len(header) - len(comment) - 1 - 2)  # -1 blank, -2 hints
         if n_diff <= 1:
             avail = max(1, capacity - len(header) - len(comment) - 1)
-        start = min(max(0, n_diff - avail), self._approval_scroll)
-        start = max(0, start)
+        max_start = max(0, n_diff - avail)
+        if self._approval_scroll < 0:
+            start = max_start  # open showing the diff's bottom (latest changes)
+        else:
+            start = min(max_start, self._approval_scroll)
         # Clamp back so overscroll at either end can't accumulate.
         self._approval_scroll = start
         window = diff[start:start + avail]
@@ -796,6 +819,22 @@ class StreamUI:
             return
         rows = self._body_terminal_rows(True)
         footer = (self._render_prompt(), self._status, self._context_label())
+        modal = self._awaiting is not None and self._approval_preview is not None
+
+        # Approval modal open: the modal body IS the screen — window the
+        # transcript so the frame fits the viewport, and re-render the whole
+        # thing in place. The modal's rows are windowed output, not append
+        # content, so they must never run through the incremental
+        # common-prefix rewrite below (a modal -> transcript swap would then
+        # move the cursor up over the modal rows and native-scroll the screen).
+        if modal:
+            # Keep the one-shot flag lifecycle explicit: a stale True from a
+            # previous modal must not force a spurious redraw after this one's
+            # first append frame. `_flow_modal_frame` re-arms it anyway.
+            self._post_modal_frame = False
+            self._flow_modal_frame(rows, footer)
+            self._emitted_modal = True
+            return
 
         # In-app scrollback: when the user has scrolled up (PageUp/Home/↑/wheel),
         # window the full in-memory transcript honoring `_scroll` with the footer
@@ -805,39 +844,32 @@ class StreamUI:
         # append-style would leave the earliest lines unreachable.
         if self._scroll > 0:
             self._scrolled_view = True
-            file = self._console.file
-            file.write("\x1b[H\r\x1b[J")
-            file.write(self._flow_scroll_text(rows, footer))
-            file.flush()
-            self._sync_cursor(file)
-            self._emitted_rows = rows
-            self._emitted_footer = footer
-            self._emitted_footer_h = self._footer_rows()
-            self._flow_started = True
-            self._force_full = False
-            self._mark_flushed()
+            self._flow_modal_frame(rows, footer)
             return
 
-        # Returned to the bottom from an in-app scrollback view: repaint the live
-        # bottom window on screen so the append-style bookkeeping (full transcript
-        # in native scrollback, tail in the viewport) is re-established from a
-        # clean anchor before normal incremental writes resume.
-        if self._scrolled_view:
+        # Returned to the bottom from a non-append view (in-app scrollback or
+        # the approval modal): redraw the live bottom frame in place — clear
+        # and write from the top so the whole frame overwrites the viewport
+        # with no scrollback churn. The user must NOT see the transcript jump
+        # or the view scroll just because the modal closed or the scrollback
+        # view ended. (A cursor-up incremental rewrite here is what used to
+        # produce the reported scroll: cursor-up arithmetic over modal rows
+        # moved the cursor over content the terminal had already scrolled.)
+        if self._scrolled_view or self._emitted_modal:
             self._scrolled_view = False
-            file = self._console.file
-            file.write("\x1b[H\r\x1b[J")
-            file.write(self._flow_scroll_text(rows, footer))
-            file.flush()
-            self._sync_cursor(file)
-            self._emitted_rows = rows
-            self._emitted_footer = footer
-            self._emitted_footer_h = self._footer_rows()
-            self._flow_started = True
-            self._force_full = False
-            self._mark_flushed()
+            self._post_modal_frame = False
+            self._emitted_modal = False
+            self._flow_modal_frame(rows, footer)
             return
 
         if self._flow_started and rows == self._emitted_rows and footer == self._emitted_footer:
+            return
+        # One-shot: the first frame after a viewport redraw must also be drawn
+        # in place (see `_post_modal_frame` in __init__).
+        if self._post_modal_frame:
+            self._flow_modal_frame(rows, footer)
+            # `_flow_modal_frame` re-arms the flag; this redraw consumes it.
+            self._post_modal_frame = False
             return
         k = 0
         while (
@@ -876,6 +908,7 @@ class StreamUI:
         self._emitted_rows = rows
         self._emitted_footer = footer
         self._emitted_footer_h = self._footer_rows()
+        self._emitted_modal = False
         self._flow_started = True
         self._force_full = False
         self._mark_flushed()
@@ -904,6 +937,31 @@ class StreamUI:
         if footer[1]:
             text += "\n" + footer[1]
         return text
+
+    def _flow_modal_frame(self, rows: list[str], footer) -> None:
+        """Draw one viewport-sized frame in place: ``_scroll``-offset window of
+        the body rows plus the pinned prompt/status footer.
+
+        Used for every non-append frame: the approval modal (its rows are
+        windowed output, not scrollback content), the in-app scrollback view,
+        and clean-anchor redraws when returning to the bottom (from a scrollback
+        view or after the approval modal closes). The frame is always at most
+        one screen and is drawn from the top of the screen, so writing it never
+        native-scrolls the buffer."""
+        file = self._console.file
+        file.write("\x1b[H\r\x1b[J")
+        file.write(self._flow_scroll_text(rows, footer))
+        file.flush()
+        self._sync_cursor(file)
+        self._emitted_rows = rows
+        self._emitted_footer = footer
+        self._emitted_footer_h = self._footer_rows()
+        self._flow_started = True
+        self._force_full = False
+        self._mark_flushed()
+        # Arm the one-shot guard in `_flush_flow`: the next incremental frame
+        # must be an in-place redraw, not a bottom-anchored append.
+        self._post_modal_frame = True
 
     # ---------------------------------------------------------- commit -----
 
@@ -2222,9 +2280,14 @@ class StreamUI:
                     if req.preview:
                         # edit/write: show the dry-run diff as a modal whose
                         # header carries the Enter=apply / Esc=deny / text=deny+
-                        # comment prompt; the status line stays empty.
+                        # comment prompt; the status line stays empty. The
+                        # diff window opens anchored at its bottom (sentinel
+                        # resolved by _window_approval_rows); the transcript
+                        # scroll is cleared so the modal (a bottom-anchored
+                        # viewport frame) owns the screen.
                         self._approval_preview = req.preview
-                        self._approval_scroll = 0
+                        self._approval_scroll = -1
+                        self._scroll = 0
                         self._status = ""
                         self._force_full = True
                     else:

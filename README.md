@@ -9,7 +9,7 @@ and you watch everything live in a terminal UI or one-shot print mode.
 ## Requirements
 
 - Python >= 3.12
-- An OpenAI-compatible chat-completions endpoint with streaming (e.g. vLLM)
+- An OpenAI-compatible chat-completions endpoint with streaming
 
 ## Install
 
