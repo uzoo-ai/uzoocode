@@ -102,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
             policy=policy,
             context_window=cfg.context_window,
             compact=cfg.compact,
+            language=cfg.language,
             cfg=cfg,
         )
         return 0

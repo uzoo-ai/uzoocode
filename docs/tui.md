@@ -1,0 +1,65 @@
+# TUI
+
+The interface language is selectable — `language: ru` (default) or
+`language: en` in `config.yml` (see [docs/configuration.md](configuration.md));
+this page documents it in English.
+
+## Launching
+
+- `uzoo -i`, or
+- `uzoo` with no prompt in an interactive terminal (the TUI is the default).
+
+The agent runs on a background thread; its events (streamed text, tool calls,
+usage) are pushed through a queue and rendered live. The status line shows
+the current model and the context usage: tokens, percentage of
+`context_window`, and `(auto)` when auto-compaction is enabled.
+
+## Input and keys
+
+| Input | Action |
+| --- | --- |
+| Enter | Submit the prompt (or run the highlighted `/` suggestion) |
+| Tab | Autocomplete a slash command |
+| Ctrl+C | Quit |
+| Up / Down | Scroll the transcript |
+| PageUp / PageDown | Scroll by 10 lines |
+| Home / End | Jump to the oldest / newest output (move caret to prompt start/end when already at the bottom) |
+| Mouse wheel | Scroll |
+| Bracketed paste | Insert pasted text into the prompt |
+
+On terminals without raw-input support (Windows without a msvcrt path), the
+TUI falls back to line mode: slash autocomplete and scroll keys are
+unavailable, but prompts and commands still work.
+
+## Slash commands
+
+Type `/` to get a fuzzy-matched autocomplete popup; Enter runs the highlighted
+command.
+
+| Command | Meaning |
+| --- | --- |
+| `/resume [<number\|id>]` | Open the session picker for this working directory, or resume the given session directly. |
+| `/allow` | Open the tool-policy preset picker (`all`, `this_folder`, `require_approval`); applying a preset persists it to the config file. |
+| `/compact` | Summarize the old context now (ignored while a run is in progress). |
+| `/tools` | Toggle `web_search` and each MCP server on/off; changes apply live to the running agent and persist to the config file. |
+| `/exit` | Quit (works even mid-run). |
+
+## Approvals
+
+When the tool policy requires approval (`require_approval`, or a policy
+`ask`), a modal shows the tool call and — for `edit`/`write` — a diff preview
+you can scroll (Up/Down, PageUp/PageDown, Home/End, mouse wheel).
+
+- **Enter** — approve (only with an empty comment box).
+- **Escape** — deny.
+- Typing text and pressing Enter — deny with a free-text comment; the comment
+  is returned to the model as tool-result feedback so it can adjust.
+
+## Auto-compaction
+
+With `compact.auto: true` (default), when the conversation exceeds
+`context_window - reserve_tokens`, uzoocode summarizes the old prefix into a
+structured checkpoint and keeps a recent verbatim tail before starting the
+next run. Settings live under the `compact` key — see
+[configuration.md](configuration.md). `/compact` triggers the same
+procedure manually.

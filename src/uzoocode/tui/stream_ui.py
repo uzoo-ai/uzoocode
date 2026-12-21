@@ -50,6 +50,7 @@ from uzoocode.agent.events import (
     UsageReport,
 )
 from uzoocode.ai.types import Message, TextContent, Thinking, ToolCall, Usage
+from uzoocode.i18n import T
 
 _FRAME_S = 1 / 60
 _MAX_TOOL_ARGS = 200
@@ -82,14 +83,9 @@ _WIN_FNKEY = {
 }
 
 
-# Slash commands available to the command autocomplete popup.
-_SLASH_COMMANDS = [
-    {"name": "resume", "description": "продолжить сессию", "argumentHint": "<номер|id>"},
-    {"name": "allow", "description": "разрешения на инструменты"},
-    {"name": "compact", "description": "сжать контекст сессии"},
-    {"name": "tools", "description": "инструменты и MCP-серверы"},
-    {"name": "exit", "description": "завершить приложение"},
-]
+# Internal marker on CompactionEnd.error meaning "transcript unchanged, nothing
+# was compacted" (see _compact_worker / _on_event). NOT user-facing text.
+NOTHING_TO_COMPACT = "__nothing_to_compact__"
 
 
 def _effective_cps(pending: int) -> float:
@@ -163,7 +159,9 @@ class StreamUI:
         context_window: int = 128_000,
         compact: dict | None = None,
         cfg=None,
+        language: str = "",
     ) -> None:
+        self._t = T(language or (getattr(cfg, "language", "") or ""))
         self._agent_factory = agent_factory
         self._store = store
         self._cwd = cwd
@@ -208,9 +206,8 @@ class StreamUI:
         # Always-visible context indicator (tokens + fill % of _context_window).
         # Cached by _base_messages identity — the loop copies the transcript and
         # reassigns _base_messages only after each run / load / compaction.
-        self._ctx_label: str = "контекст 0 ток. · 0.0% / n/a"
+        self._ctx_label: str = self._t.t("ctx.init")
         self._ctx_sig: tuple | None = None
-        self._model: str = ""
         self._prompt = ""
         # Text-edit caret (insertion index into `_prompt`) for Left/Right/Home/
         # End navigation like a normal terminal. `_cursor_visible` tracks the
@@ -353,7 +350,7 @@ class StreamUI:
         if self._ac_items:
             body.append("\n")
             for i, name in enumerate(self._ac_items):
-                cmd = next((c for c in _SLASH_COMMANDS if c["name"] == name), {})
+                cmd = next((c for c in self._t.slashes if c["name"] == name), {})
                 desc = cmd.get("description", "")
                 text = f"/{name}  {desc}"
                 if i == self._ac_idx:
@@ -367,12 +364,12 @@ class StreamUI:
         """Modal picker body (sessions or /allow presets) with the row highlighted."""
         if self._pick_kind == "tools":
             body = Text(
-                "· Инструменты (↑/↓ — выбрать, Enter — вкл/выкл, Esc — отмена)",
+                self._t.t("picker.tools_title"),
                 style="dim",
             )
             body.append("\n")
             for i, row in enumerate(self._picker or []):
-                state = "вкл" if row["enabled"] else "выкл"
+                state = self._t.t("picker.toggle_on" if row["enabled"] else "picker.toggle_off")
                 line = f"{row['name']}: {state}"
                 if i == self._pick_idx:
                     body.append("> " + line, style="reverse")
@@ -382,12 +379,12 @@ class StreamUI:
             return body
         if self._pick_kind == "presets":
             labels = {
-                "all": "all — все инструменты разрешены",
-                "this_folder": "this folder — только в этой папке",
-                "require_approval": "require approval — спрашивать на каждый вызов",
+                "all": self._t.t("preset.all"),
+                "this_folder": self._t.t("preset.this_folder"),
+                "require_approval": self._t.t("preset.require_approval"),
             }
             body = Text(
-                "· Разрешения (↑/↓ — выбрать, Enter — применить+сохранить, Esc — отмена)",
+                self._t.t("picker.allow_title"),
                 style="dim",
             )
             body.append("\n")
@@ -399,12 +396,11 @@ class StreamUI:
                     body.append("  " + line)
                 body.append("\n")
             return body
-        body = Text("· Сессии из этой папки (↑/↓ — выбрать, Enter — открыть, Esc — отмена)",
-                    style="dim")
+        body = Text(self._t.t("picker.sessions_title"), style="dim")
         body.append("\n")
         for i, s in enumerate(self._picker or []):
-            title = s.title or "Без названия"
-            line = f"{i + 1}. {title} · {s.cwd} · {s.message_count} смс"
+            title = s.title or self._t.t("session.untitled")
+            line = self._t.t("session.line", i=i + 1, title=title, cwd=s.cwd, count=s.message_count)
             if i == self._pick_idx:
                 body.append("> " + line, style="reverse")
             else:
@@ -422,8 +418,7 @@ class StreamUI:
         req = self._awaiting
         tool = req.name if req is not None else "tool"
         header = Text(
-            f"· {tool}: предпросмотр изменений · "
-            "Enter=применить · Esc=отклонить · текст+Enter=отклонить с комм.",
+            self._t.t("approval.header", tool=tool),
             style="bold",
         )
         diff = self._diff_text(self._approval_preview) if self._approval_preview else Text()
@@ -631,7 +626,7 @@ class StreamUI:
         if self._ac_items:
             tail.append("\n")
             for i, name in enumerate(self._ac_items):
-                cmd = next((c for c in _SLASH_COMMANDS if c["name"] == name), {})
+                cmd = next((c for c in self._t.slashes if c["name"] == name), {})
                 desc = cmd.get("description", "")
                 text = f"/{name}  {desc}"
                 if i == self._ac_idx:
@@ -715,10 +710,10 @@ class StreamUI:
         window = items[start:start + avail]
         out = [header]
         if start > 0:
-            out.append(f"  … ещё {start} вверх")
+            out.append(self._t.t("picker.more_up", n=start))
         out.extend(window)
         if start + len(window) < n_items:
-            out.append(f"  … ещё {n_items - start - len(window)} вниз")
+            out.append(self._t.t("picker.more_down", n=n_items - start - len(window)))
         return out
 
     def _approval_rows(self) -> list[str]:
@@ -777,10 +772,10 @@ class StreamUI:
         out = list(header)
         out.append("")
         if n_diff and start > 0:
-            out.append(f"  … ещё {start} вверх")
+            out.append(self._t.t("picker.more_up", n=start))
         out.extend(window)
         if start + len(window) < n_diff:
-            out.append(f"  … ещё {n_diff - start - len(window)} вниз")
+            out.append(self._t.t("picker.more_down", n=n_diff - start - len(window)))
         if comment:
             out += comment
         return out
@@ -1004,13 +999,13 @@ class StreamUI:
             return self._ctx_label
         self._ctx_sig = sig
         if self._context_window <= 0:
-            self._ctx_label = "контекст: n/a"
+            self._ctx_label = self._t.t("ctx.na")
         else:
             tok = self._context_tokens()
             pct = tok / self._context_window * 100
-            label = f"контекст {tok:,} ток. · {pct:.1f}% / {self._context_window // 1000}k"
+            label = self._t.t("ctx.line", tok=tok, pct=pct, window=self._context_window // 1000)
             if self._compact_auto:
-                label += " (auto)"
+                label += self._t.t("ctx.auto_suffix")
             self._ctx_label = label
             self._dirty = True
         return self._ctx_label
@@ -1077,9 +1072,9 @@ class StreamUI:
         self._spinner_elapsed += _FRAME_S
         glyph = self._spinner_glyph()
         if self._active_tool:
-            label = f"ждём результат {self._active_tool}…"
+            label = self._t.t("wait.tool", tool=self._active_tool)
         else:
-            label = "ждём ответ модели…"
+            label = self._t.t("wait.model")
         self._status = f"{glyph} {label}"
         self._dirty = True
 
@@ -1092,9 +1087,9 @@ class StreamUI:
         if isinstance(event, AgentStart):
             self._set_status(model=event.model or "(default)")
             self._model = event.model or ""
-            self._append_line(f"── модель: {event.model or '(default)'} ──", "bold cyan")
+            self._append_line(self._t.t("event.model", model=event.model or "(default)"), "bold cyan")
         elif isinstance(event, TurnStart):
-            self._append_line(f"── оборот {event.turn} ──", "dim")
+            self._append_line(self._t.t("event.turn", turn=event.turn), "dim")
         elif isinstance(event, MessageReasoning):
             self._pending_t += event.text
             self._dirty = True
@@ -1144,35 +1139,36 @@ class StreamUI:
             ):
                 self._store.append_messages(self._session_id, event.messages)
         elif isinstance(event, CompactionStart):
-            self._append_line("── сжатие контекста… ──", "dim")
+            self._append_line(self._t.t("event.compact_start"), "dim")
         elif isinstance(event, CompactionEnd):
-            if event.error:
-                self._append_line(f"── сжатие не удалось: {event.error} ──", "red")
+            if event.error == NOTHING_TO_COMPACT:
+                self._append_line(f"── {self._t.t('compact.nothing')} ──", "dim")
+            elif event.error:
+                self._append_line(self._t.t("event.compact_fail", error=event.error), "red")
             else:
-                self._append_line(f"── контекст сжат, удержано {event.kept} сообщений ──", "bold")
+                self._append_line(self._t.t("event.compact_done", kept=event.kept), "bold")
                 self._set_status()
             if event.run_prompt:
                 self._run_prompt(event.run_prompt)
         elif isinstance(event, AgentEnd):
             self._commit_live()
             if event.finish_reason == "error":
-                self._append_line("── завершение с ошибкой ──", "red")
+                self._append_line(self._t.t("event.error_end"), "red")
                 if event.error:
                     self._append_line(event.error, "red")
             elif event.finish_reason in ("turn_limit", "truncated", "unfinished"):
                 reason = {
-                    "turn_limit": f"достигнут лимит оборотов ({event.turns})",
-                    "truncated": "ответ оборван лимитом вывода до выполнения инструмента",
-                    "unfinished": "незавершённый/повторяющийся ответ без действия",
+                    "turn_limit": self._t.t("event.reason.turn_limit", turns=event.turns),
+                    "truncated": self._t.t("event.reason.truncated"),
+                    "unfinished": self._t.t("event.reason.unfinished"),
                 }.get(event.finish_reason, event.finish_reason)
                 self._append_line(
-                    f"── прервано: {reason}, "
-                    "задача не завершена — отправьте следующее сообщение, чтобы продолжить ──",
+                    self._t.t("event.interrupted", reason=reason),
                     "yellow",
                 )
             else:
                 self._append_line(
-                    f"── готово ({event.finish_reason}, {event.turns} об.)",
+                    self._t.t("event.done", reason=event.finish_reason, turns=event.turns),
                     "bold",
                 )
                 if event.total_usage.seen:
@@ -1186,7 +1182,7 @@ class StreamUI:
                         and usage.prompt_tokens > 0
                     ):
                         rate = usage.cached_tokens / usage.prompt_tokens * 100
-                        stats += f", кэш {rate:.1f}%"
+                        stats += self._t.t("stats.cache", rate=rate)
                     self._append_line(stats, "dim")
             if self._store is not None and self._session_id is not None:
                 self._store.update_finish_reason(self._session_id, event.finish_reason)
@@ -1201,7 +1197,7 @@ class StreamUI:
         history = self._store.load_branch(self._session_id)
         if not history:
             return
-        self._append_line("── история сессии ──", "dim")
+        self._append_line(self._t.t("event.history"), "dim")
         for m in history:
             if m.role == "system":
                 continue
@@ -1627,9 +1623,7 @@ class StreamUI:
         desc = format_tool_call(req.name, req.args)
         if len(desc) > 60:
             desc = desc[:60] + "…"
-        self._status = (
-            f"approve {req.name} {desc}? [Enter=да | Esc=нет | текст=отказ+комм.]"
-        )
+        self._status = self._t.t("approval.status", tool=req.name, desc=desc)
         if self._approval_comment:
             self._status += f"\n> {self._approval_comment}"
         self._dirty = True
@@ -1651,7 +1645,7 @@ class StreamUI:
         query = p[1:]
         scored = [
             (score, c["name"])
-            for c in _SLASH_COMMANDS
+            for c in self._t.slashes
             if (score := self._fuzzy_score(query, c["name"])) is not None
         ]
         scored.sort()
@@ -1817,7 +1811,7 @@ class StreamUI:
                 return  # ignore mid-run
             self._ensure_runtime()
             if self._store is None or self._session_id is None or not self._base_messages:
-                self._append_line("· нечего сжимать (нет сообщений сессии)", "dim")
+                self._append_line(self._t.t("menu.compact.no_msgs"), "dim")
                 return
             self._pending_prompt = ""
             threading.Thread(target=self._compact_worker, daemon=True).start()
@@ -1896,7 +1890,7 @@ class StreamUI:
             return
         if new_base is self._base_messages:
             # Unchanged (nothing to compact / empty summary): no persistence.
-            self._sink.emit(CompactionEnd(kept=0, error="нечего сжимать", run_prompt=run_prompt))
+            self._sink.emit(CompactionEnd(kept=0, error=NOTHING_TO_COMPACT, run_prompt=run_prompt))
             return
         self._base_messages = new_base
         self._cum_usage.prompt_tokens += usage.prompt_tokens
@@ -1913,13 +1907,13 @@ class StreamUI:
 
     def _open_picker(self) -> None:
         if self._store is None:
-            self._append_line("· нет хранилища сессий (запусти с --db)", "dim")
+            self._append_line(self._t.t("menu.no_store"), "dim")
             return
         sessions = [
             s for s in self._store.list_sessions(self._cwd, limit=50) if s.message_count > 0
         ]
         if not sessions:
-            self._append_line("· нет сессий в базе для этого каталога", "dim")
+            self._append_line(self._t.t("menu.no_sessions"), "dim")
             return
         self._picker = sessions
         self._pick_kind = "sessions"
@@ -1956,7 +1950,7 @@ class StreamUI:
     def _toggle_menu_row(self, row: dict) -> None:
         """Flip one /tools row: live-apply to the running agent + persist config."""
         if self._busy:
-            self._append_line("· подождите завершения текущего запуска", "dim")
+            self._append_line(self._t.t("menu.busy"), "dim")
             return
         if self._agent is None:
             self._ensure_runtime()
@@ -1974,12 +1968,12 @@ class StreamUI:
         reg = agent.registry
         if not enabled:
             if reg.remove("web_search") is not None:
-                self._append_line("· web_search выключен", "bold")
+                self._append_line(self._t.t("menu.search.off"), "bold")
             else:
-                self._append_line("· web_search и так выключен", "dim")
+                self._append_line(self._t.t("menu.search.already_off"), "dim")
         else:
             if reg.get("web_search") is not None:
-                self._append_line("· web_search уже включен", "dim")
+                self._append_line(self._t.t("menu.search.already_on"), "dim")
             else:
                 from uzoocode.tools.search import WebSearchTool, build_search_provider
                 search_cfg = dict((cfg.search if cfg else None) or {})
@@ -1987,9 +1981,9 @@ class StreamUI:
                 provider = build_search_provider(search_cfg)
                 if provider is not None:
                     reg.add(WebSearchTool(provider))
-                    self._append_line("· web_search включен", "bold")
+                    self._append_line(self._t.t("menu.search.on"), "bold")
                 else:
-                    self._append_line("· не удалось включить web_search", "dim")
+                    self._append_line(self._t.t("menu.search.fail"), "dim")
         self._persist_menu({"search": {"enabled": enabled}})
 
     def _set_mcp_enabled(self, name: str, enabled: bool) -> None:
@@ -2004,22 +1998,22 @@ class StreamUI:
                 srv.close()
                 agent._mcp_servers.remove(srv)
             if removed:
-                self._append_line(f"· mcp {name} выключен ({removed} tools)", "bold")
+                self._append_line(self._t.t("menu.mcp.off", name=name, count=removed), "bold")
             else:
-                self._append_line(f"· mcp {name} не подключен", "dim")
+                self._append_line(self._t.t("menu.mcp.not_connected", name=name), "dim")
         else:
             entry = ((cfg.mcp_servers if cfg else None) or {}).get(name)
             if not entry:
-                self._append_line(f"· нет конфига для mcp {name}", "dim")
+                self._append_line(self._t.t("menu.mcp.no_config", name=name), "dim")
                 return
             from uzoocode.tools.mcp import connect_mcp
             try:
                 servers = connect_mcp({name: {**entry, "enabled": True}})
             except Exception as exc:
-                self._append_line(f"· не удалось подключить mcp {name}: {exc}", "dim")
+                self._append_line(self._t.t("menu.mcp.fail_exc", name=name, exc=exc), "dim")
                 return
             if not servers:
-                self._append_line(f"· не удалось подключить mcp {name}", "dim")
+                self._append_line(self._t.t("menu.mcp.fail", name=name), "dim")
                 return
             srv = servers[0]
             added = 0
@@ -2028,7 +2022,7 @@ class StreamUI:
                     agent.registry.add(t)
                     added += 1
             agent._mcp_servers.append(srv)
-            self._append_line(f"· mcp {name} включен ({added} tools)", "bold")
+            self._append_line(self._t.t("menu.mcp.on", name=name, count=added), "bold")
         self._persist_menu({"mcp_servers": {name: {"enabled": enabled}}})
 
     def _persist_menu(self, updates: dict) -> None:
@@ -2039,12 +2033,12 @@ class StreamUI:
         try:
             update_config(config_write_path(cfg), updates)
         except OSError as exc:
-            self._append_line(f"· не удалось записать конфиг: {exc}", "dim")
+            self._append_line(self._t.t("menu.config.fail", exc=exc), "dim")
 
     def _open_allow_picker(self) -> None:
         """Open the /allow preset picker (mode highlight; Enter applies+persists)."""
         if self._policy is None:
-            self._append_line("· политика инструментов недоступна", "dim")
+            self._append_line(self._t.t("menu.no_policy"), "dim")
             return
         from uzoocode.policy import PRESETS
 
@@ -2102,7 +2096,7 @@ class StreamUI:
             try:
                 write_policy_file(cfg_path, chosen)
             except OSError as exc:
-                self._append_line(f"· не удалось записать конфиг: {exc}", "dim")
+                self._append_line(self._t.t("menu.config.fail", exc=exc), "dim")
             self._close_picker()
             self._append_line(f"tools: {chosen}", "bold")
             return
@@ -2113,7 +2107,7 @@ class StreamUI:
 
     def _do_resume(self, arg: str) -> None:
         if self._store is None:
-            self._append_line("· нет хранилища сессий (запусти с --db)", "dim")
+            self._append_line(self._t.t("menu.no_store"), "dim")
             return
         sessions = [
             s for s in self._store.list_sessions(self._cwd, limit=50) if s.message_count > 0
@@ -2124,7 +2118,7 @@ class StreamUI:
                 arg = sessions[idx - 1].id
         session = self._store.get_session(arg)
         if session is None:
-            self._append_line("· нет сессии для resume", "dim")
+            self._append_line(self._t.t("menu.no_resume"), "dim")
             return
         self._session_id = session.id
         self._base_messages = self._store.load_active(session.id)
@@ -2132,9 +2126,9 @@ class StreamUI:
         self._clear_transcript()
         self._append_history()
         self._title_done = True
-        title = session.title or "Без названия"
+        title = session.title or self._t.t("session.untitled")
         self._append_line(
-            f"· продолжаем сессию {title!r} ({len(self._base_messages)} сообщений)", "dim"
+            self._t.t("session.resume_line", title=title, count=len(self._base_messages)), "dim"
         )
 
     def _on_run_done(self, result) -> None:
@@ -2172,14 +2166,9 @@ class StreamUI:
             # Title is cosmetic; never fail the session over it.
             pass
 
-    @staticmethod
-    def _ask_title(models, prompt: str) -> str:
+    def _ask_title(self, models, prompt: str) -> str:
         """One-shot: ask the model for a short (2-6 word) session title."""
-        sys = (
-            "Ты — помощник, дающий краткое название диалогу по его теме. "
-            "Ответь ТОЛЬКО одним коротким названием в 2-6 слов, без кавычек, "
-            "без пояснений и без точки."
-        )
+        sys = self._t.t("title.prompt")
         text = "".join(
             c.text
             for c in models.stream(
@@ -2274,6 +2263,7 @@ def run_tui(
     context_window: int = 128_000,
     compact: dict | None = None,
     cfg=None,
+    language: str = "",
 ) -> None:
     try:
         asyncio.run(
@@ -2286,6 +2276,7 @@ def run_tui(
                 context_window=context_window,
                 compact=compact,
                 cfg=cfg,
+                language=language,
             ).run()
         )
     except KeyboardInterrupt:
