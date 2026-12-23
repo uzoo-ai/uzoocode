@@ -44,6 +44,10 @@ command.
 | `/tools` | Toggle `web_search` and each MCP server on/off; changes apply live to the running agent and persist to the config file. |
 | `/exit` | Quit (works even mid-run). |
 
+The pickers (`/resume`, `/allow`, `/tools`) open, navigate, and close in
+place — the screen is redrawn as one viewport-sized frame, so selecting an
+item never scrolls the transcript, however long the session is.
+
 ## Approvals
 
 When the tool policy requires approval (`require_approval`, or a policy

@@ -1978,7 +1978,9 @@ class StreamUI:
         self._pick_idx = 0
         self._prompt = ""
         self._cursor = 0
-        self._force_full = True
+        # Redraw in place via the modal-frame path (viewport-windowed), not a
+        # full-history rewrite: a long transcript overflowed and native-scrolled.
+        self._emitted_modal = True
         self._dirty = True
 
     def _open_menu(self) -> None:
@@ -2002,7 +2004,8 @@ class StreamUI:
         self._pick_idx = 0
         self._prompt = ""
         self._cursor = 0
-        self._force_full = True
+        # In-place viewport redraw (see _open_picker); never a full rewrite.
+        self._emitted_modal = True
         self._dirty = True
 
     def _toggle_menu_row(self, row: dict) -> None:
@@ -2110,12 +2113,18 @@ class StreamUI:
         self._pick_idx = cur
         self._prompt = ""
         self._cursor = 0
-        self._force_full = True
+        # In-place viewport redraw (see _open_picker); never a full rewrite.
+        self._emitted_modal = True
         self._dirty = True
 
     def _close_picker(self) -> None:
         self._picker = None
-        self._force_full = True
+        # Closing the picker swaps the body back to the transcript. Redraw that
+        # as one in-place viewport frame (the approval-modal mechanism): the
+        # incremental _force_full path would rewrite the WHOLE transcript from
+        # the top of the screen and native-scroll it whenever the session is
+        # taller than the viewport.
+        self._emitted_modal = True
         self._dirty = True
 
     def _pick_move(self, seq: bytes) -> None:
@@ -2188,6 +2197,12 @@ class StreamUI:
         self._append_line(
             self._t.t("session.resume_line", title=title, count=len(self._base_messages)), "dim"
         )
+        # Redraw the replaced transcript as one in-place viewport frame (the
+        # approval-modal mechanism), not an append: the incremental path would
+        # rewrite against the stale emitted rows and native-scroll the screen.
+        self._scroll = 0
+        self._emitted_modal = True
+        self._dirty = True
 
     def _on_run_done(self, result) -> None:
         transcript, usage = result
@@ -2249,6 +2264,11 @@ class StreamUI:
                 self._cum_usage = resumed.usage
                 self._title_done = True
                 self._append_history()
+                # First frame draws the resumed history in place (bottom
+                # window, footer pinned) instead of filling the fresh screen
+                # and native-scrolling it.
+                self._scroll = 0
+                self._emitted_modal = True
         self._dirty = False
 
         input_thread = self._start_input()
