@@ -139,7 +139,13 @@ class OpenAICompatProvider:
         *,
         model: str = "",
         tools: list[dict] | None = None,
+        timeout: float | None = None,
     ) -> Iterator[StreamChunk]:
+        # An explicit per-call timeout means the caller needs a prompt answer
+        # (e.g. the unexpected-stop judge): bound it to a single attempt so the
+        # retry ladder (backoff / Retry-After / DNS ride-out) can't multiply the
+        # latency the caller asked to avoid.
+        max_attempts = 1 if timeout is not None else self.max_attempts
         model = model or self.default_model
         payload = self._build_payload(model, messages, tools)
 
@@ -151,7 +157,7 @@ class OpenAICompatProvider:
         while True:
             attempt += 1
             try:
-                for chunk in self._once(payload):
+                for chunk in self._once(payload, timeout=timeout):
                     produced = True
                     yield chunk
                 return
@@ -162,7 +168,7 @@ class OpenAICompatProvider:
                 # only after the generic attempt cap.
                 if produced:
                     raise RuntimeError(f"provider request failed: {exc}") from exc
-                if attempt >= self.max_attempts:
+                if attempt >= max_attempts:
                     raise RuntimeError(f"provider request failed: {exc}") from exc
                 if exc.retry_after is not None:
                     time.sleep(min(exc.retry_after, _MAX_RETRY_AFTER_S))
@@ -171,15 +177,17 @@ class OpenAICompatProvider:
             except _RetryableConnect as exc:
                 if produced:
                     raise RuntimeError(f"provider request failed: {exc}") from exc
-                if self._is_dns_again(exc):
+                if self._is_dns_again(exc) and max_attempts > 1:
                     # EAI_AGAIN = *temporary* DNS failure; retry over a real
                     # window instead of the generic attempt cap (which gives up
                     # after ~1.5s) so a brief resolver hiccup doesn't kill a run.
+                    # Only when retries are allowed — a per-call timeout must
+                    # answer promptly, so it fails on the first attempt.
                     if dns_since is None:
                         dns_since = time.monotonic()
                     if time.monotonic() - dns_since >= self.dns_retry_total:
                         raise RuntimeError(f"provider request failed: {exc}") from exc
-                elif attempt >= self.max_attempts:
+                elif attempt >= max_attempts:
                     raise RuntimeError(f"provider request failed: {exc}") from exc
                 # Cap the sleep so a long DNS window doesn't back off too hard.
                 time.sleep(min(self.retry_backoff * attempt, _MAX_BACKOFF_S))
@@ -211,13 +219,16 @@ class OpenAICompatProvider:
             body["tool_choice"] = "auto"
         return body
 
-    def _once(self, payload: dict[str, Any]) -> Iterator[StreamChunk]:
+    def _once(self, payload: dict[str, Any], *, timeout: float | None = None) -> Iterator[StreamChunk]:
         headers = {"Content-Type": "application/json", **self.extra_headers}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
         try:
-            with httpx.Client(timeout=self.timeout, follow_redirects=True) as client:
+            with httpx.Client(
+                timeout=timeout if timeout is not None else self.timeout,
+                follow_redirects=True,
+            ) as client:
                 with client.stream(
                     "POST", f"{self.base_url}/chat/completions", headers=headers, json=payload
                 ) as resp:

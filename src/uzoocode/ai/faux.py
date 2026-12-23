@@ -27,6 +27,7 @@ class FauxProvider:
         *,
         model: str = "",
         tools: list[dict] | None = None,
+        timeout: float | None = None,
     ) -> Iterator[StreamChunk]:
         self.calls.append(messages)
         if self._turns:

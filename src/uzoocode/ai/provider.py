@@ -25,8 +25,14 @@ class Provider(Protocol):
         *,
         model: str,
         tools: list[dict] | None = None,
+        timeout: float | None = None,
     ) -> Iterator[StreamChunk]:
-        """Stream a normalized response for one model request. May raise on transport errors."""
+        """Stream a normalized response for one model request. May raise on transport errors.
+
+        ``timeout`` overrides the provider's default per-request timeout for
+        this call only — use it for cheap auxiliary requests (e.g. the
+        unexpected-stop judge) that must never stall a finished run.
+        """
         ...
 
 

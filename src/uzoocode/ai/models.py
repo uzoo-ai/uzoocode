@@ -40,7 +40,11 @@ class Models:
         *,
         model: str = "",
         tools: list[dict] | None = None,
+        timeout: float | None = None,
     ) -> Iterator[StreamChunk]:
         return self._provider.stream(
-            messages, model=model or self.default_model, tools=tools
+            messages,
+            model=model or self.default_model,
+            tools=tools,
+            timeout=timeout,
         )

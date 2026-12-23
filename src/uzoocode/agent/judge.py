@@ -47,6 +47,14 @@ _UNEXPECTED_STOP_QUESTION = (
 _MAX_MESSAGE_CHARS = 24_000
 _MAX_REQUEST_CHARS = 1500
 
+# Hard cap for the judge call itself. The judge is only a retry heuristic —
+# its verdict merely adds a continuation turn — so it must never be able to
+# stall a finished run: the provider's default timeout (600s x retries) would
+# leave the CLI hanging for up to ~30min on a slow endpoint. A timeout here
+# degrades to verdict=None (the fail-safe: treat the turn as genuine
+# completion), which the loop already handles.
+_JUDGE_TIMEOUT_S = 60.0
+
 
 @dataclass
 class JudgeVerdict:
@@ -108,7 +116,7 @@ def classify_unexpected_stop(
     question_full = payload[1].content  # the user message is the full classifier prompt
     text = ""
     try:
-        for chunk in models.stream(payload, model=model):
+        for chunk in models.stream(payload, model=model, timeout=_JUDGE_TIMEOUT_S):
             if chunk.text:
                 text += chunk.text
     except Exception as exc:  # a failed judge must not crash the agent loop

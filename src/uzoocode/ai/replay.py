@@ -45,6 +45,7 @@ class ReplayProvider:
         *,
         model: str = "",
         tools: list[dict] | None = None,
+        timeout: float | None = None,
     ) -> Iterator[StreamChunk]:
         prev = 0.0
         for row in self._rows:
