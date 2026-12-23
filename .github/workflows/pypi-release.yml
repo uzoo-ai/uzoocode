@@ -1,0 +1,56 @@
+name: PyPI release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment: pypi
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Extract version
+        id: version
+        run: |
+          V=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' pyproject.toml)
+          test -n "$V" || { echo "no version in pyproject.toml" >&2; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Check tag
+        id: tag
+        run: |
+          if git rev-parse -q --verify "refs/tags/v${{ steps.version.outputs.version }}" >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create and push tag
+        if: steps.tag.outputs.exists == 'false'
+        run: |
+          git tag "v${{ steps.version.outputs.version }}"
+          git push origin "v${{ steps.version.outputs.version }}"
+
+      - name: Install uv
+        if: steps.tag.outputs.exists == 'false'
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build wheel
+        if: steps.tag.outputs.exists == 'false'
+        run: uv build --wheel --out-dir dist
+
+      - name: Publish to PyPI
+        if: steps.tag.outputs.exists == 'false'
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+      - name: Create GitHub release
+        if: steps.tag.outputs.exists == 'false'
+        run: gh release create "v${{ steps.version.outputs.version }}" dist/*.whl --title "v${{ steps.version.outputs.version }}" --generate-notes

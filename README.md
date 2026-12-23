@@ -134,3 +134,12 @@ issues.
 - [x] Session storage (SQLite WAL) + resume
 - [x] Context auto-compaction
 - [ ] PyInstaller single binary
+
+## Releases
+
+Every push to `main` triggers the "PyPI release" workflow. If `version` in
+`pyproject.toml` was bumped since the last release, the workflow creates and
+pushes the tag `v<version>`, builds the wheel with `uv`, publishes it to PyPI
+via trusted publishing (OIDC), and creates a GitHub Release named
+`v<version>` with the wheel attached. Pushing without a version bump is a
+no-op.
