@@ -70,9 +70,9 @@ class Config:
     # Set judge_model to route judging to a cheaper model (default: session model).
     unexpected_stop: bool = True
     judge_model: str = ""
-    # TUI interface language: "ru" (default) or "en". Unknown values fall
-    # back to ru. See uzoocode/i18n.
-    language: str = "ru"
+    # TUI interface language: "en" (default) or "ru". Unknown values fall
+    # back to en. See uzoocode/i18n.
+    language: str = "en"
 
     @classmethod
     def load(cls, path: str | None = None) -> "Config":

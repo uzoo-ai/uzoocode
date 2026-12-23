@@ -27,6 +27,14 @@ the current model and the context usage: tokens, percentage of
 | Mouse wheel | Scroll |
 | Bracketed paste | Insert pasted text into the prompt |
 
+Bracketed paste is announced (`\x1b[?2004h`) on both POSIX terminals and
+Windows (Windows Terminal, and modern conhost), so pasted multi-line text
+arrives as one `200~ … 201~` bracketed token and lands in the prompt intact —
+its newlines do not submit it line by line. On a legacy console that ignores
+the announcement, a paste arrives as a back-to-back burst of keystrokes; the
+reader coalesces that burst into one paste token (a burst whose newlines have
+content after them is a paste; a trailing Enter is a real submit).
+
 On terminals without raw-input support (Windows without a msvcrt path), the
 TUI falls back to line mode: slash autocomplete and scroll keys are
 unavailable, but prompts and commands still work.

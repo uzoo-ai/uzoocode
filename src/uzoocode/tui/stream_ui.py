@@ -1306,8 +1306,18 @@ class StreamUI:
                 self._input_mode = "line"
                 return None
             self._input_mode = "raw"
-            # msvcrt reads without echo and doesn't honor bracketed paste, so
-            # there is no input-mode toggle to enable here.
+            # Announce bracketed paste like the POSIX path: terminals that
+            # support it (Windows Terminal, modern conhost) then wrap pastes
+            # in \x1b[200~...\x1b[201~ and skip the "paste N lines?" dialog;
+            # _read_key_win decodes the markers into one ("paste", text)
+            # token. Terminals without the support still deliver the old
+            # char-per-key stream, which _input_reader_win coalesces into a
+            # paste as a fallback.
+            try:
+                sys.stdout.write("\x1b[?2004h")
+                sys.stdout.flush()
+            except (OSError, ValueError):
+                pass
             th = threading.Thread(target=self._input_reader_win, daemon=True)
             th.start()
             return th
@@ -1430,16 +1440,32 @@ class StreamUI:
         """Windows raw-input thread: msvcrt.getwch -> the same token stream."""
         while not self._quit:
             try:
-                token = self._read_key_win()
+                tokens = self._win_read_tokens()
             except (KeyboardInterrupt, EOFError):
-                token = "ctrl_c"
+                tokens = ["ctrl_c"]
             except Exception:
                 break
-            if token is None:
-                continue
-            self._input_q.put(token)
-            if token == "ctrl_c":
+            for token in tokens:
+                self._input_q.put(token)
+            if "ctrl_c" in tokens:
                 break
+
+    def _win_read_tokens(self) -> list:
+        """Decode one console read into a token list, collapsing a
+        back-to-back char burst into a single paste token (see
+        ``_win_collect_burst``)."""
+        token = self._read_key_win()
+        if token is None:
+            return []
+        if not (isinstance(token, tuple) and token[0] == "char"):
+            return [token]
+        import msvcrt
+
+        if not msvcrt.kbhit():
+            time.sleep(0.002)  # settle: rule out a paste mid-flush
+            if not msvcrt.kbhit():
+                return [token]  # isolated keystroke: typing, not a paste
+        return self._win_collect_burst(token[1])
 
     def _read_key_win(self):
         """Decode one Windows console key press (msvcrt) to a TUI token.
@@ -1480,20 +1506,90 @@ class StreamUI:
         while msvcrt.kbhit():
             c = msvcrt.getwch()
             buf += c
+            if c == "~":
+                if buf == "200~":
+                    # Bracketed-paste begin (\x1b[200~): consume until \x1b[201~.
+                    return self._win_read_paste()
+                for seq, token in (("5", b"[5~"), ("6", b"[6~"), ("3", b"[3~")):
+                    if seq in buf:
+                        return ("key", token)
+                return None
             if c in "ABCDHF":
                 key = {
                     "A": "[A", "B": "[B", "C": "[C",
                     "D": "[D", "H": "[H", "F": "[F",
                 }[c]
                 return ("key", key.encode())
-            if c == "~":
-                for seq, token in (("5", b"[5~"), ("6", b"[6~"), ("3", b"[3~")):
-                    if seq in buf:
-                        return ("key", token)
-                return None
             if c not in "0123456789;":
                 return None
         return ("key", buf.encode()) if buf else None
+
+    def _win_read_paste(self):
+        """Read a bracketed-paste payload (past the \\x1b[200~ prefix) until
+        the \\x1b[201~ terminator; return a ("paste", text) token, or
+        "ctrl_c" if Ctrl+C arrives before any payload.
+
+        Windows Terminal / conhost deliver a paste as one burst; kbhit-gated
+        reads are safe here, with a short settle so a payload spanning
+        console flushes is not cut short. The payload is consumed even when
+        the terminator does not arrive (stray paste-start), so no stray
+        bytes leak into the next decode.
+        """
+        import msvcrt
+
+        text = ""
+        end = "\x1b[201~"
+        found = False
+        idle_ms = 0
+        while not found:
+            if not msvcrt.kbhit():
+                if idle_ms >= 20:
+                    break  # sustained silence: payload over / stray marker
+                time.sleep(0.002)
+                idle_ms += 2
+                continue
+            idle_ms = 0
+            ch = msvcrt.getwch()
+            if ch == "\x03" and not text:
+                # Ctrl+C as the first payload char: the char is already
+                # consumed, so surface it as the quit token instead of
+                # swallowing it (a None return would be skipped by the
+                # reader and Ctrl+C would never quit).
+                return "ctrl_c"
+            text += ch
+            if text.endswith(end):
+                found = True
+        if found:
+            text = text[:-len(end)]
+        return ("paste", text.replace("\r\n", "\n").replace("\r", "\n"))
+
+    def _win_collect_burst(self, first) -> list:
+        """Fallback for terminals that ignore bracketed paste (2004h): a
+        paste arrives as a back-to-back burst of chars (``kbhit()`` stays
+        true across it), unlike typed keystrokes, which are separated by
+        gaps. Collect the whole burst, then fold it.
+
+        Fold rule: a newline WITH content after it means multi-line pasted
+        text -> one ("paste", text) token, so the newlines do not submit the
+        prompt line by line. A trailing newline ("x\\n") is a real submit and
+        is NOT folded. The reader is the sole queue producer, so the burst is
+        held here (never queued) until resolved — no re-ordering is possible.
+        """
+        import msvcrt
+
+        chars = [first]
+        while True:
+            if not msvcrt.kbhit():
+                time.sleep(0.002)  # settle: a paste may span console flushes
+                if not msvcrt.kbhit():
+                    break
+            chars.append(msvcrt.getwch())
+        # Collapse CRLF / CR to a single LF (the console sends CRLF for Enter).
+        text = "".join(chars).replace("\r\n", "\n").replace("\r", "\n")
+        if "\n" in text and any(text.split("\n")[1:]):
+            return [("paste", text)]
+        # Not a multi-line paste: emit the chars as normal tokens.
+        return ["enter" if c == "\n" else ("char", c) for c in text]
 
 
     def _read_paste(self, fd: int):
