@@ -5,7 +5,7 @@ from __future__ import annotations
 from uzoocode.i18n import en, ru
 
 LOCALES = {"ru": ru.STR, "en": en.STR}
-DEFAULT_LOCALE = "ru"
+DEFAULT_LOCALE = "en"
 
 
 def pick_locale(value: str) -> str:
