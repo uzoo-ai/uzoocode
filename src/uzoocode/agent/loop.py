@@ -21,6 +21,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from uzoocode.ai.models import Models
+from uzoocode.ai.openai_compat import ContextOverflowError, is_context_overflow
 from uzoocode.ai.types import Message, ToolCall, Usage
 from uzoocode.agent.events import (
     AgentEnd,
@@ -214,6 +215,16 @@ def _exec_tool_call(
     )
 
 
+def _looks_overflow(exc: Exception) -> bool:
+    """True when ``exc`` means "the request exceeded the model's context
+    window" — the provider's marker class, or a duck-typed transport error
+    (``ProviderHTTPError``) whose server body carries an overflow signature.
+    The caller reacts by compacting the transcript and retrying."""
+    if isinstance(exc, ContextOverflowError):
+        return True
+    return is_context_overflow(getattr(exc, "body", "") or "")
+
+
 def run_agent_loop(
     models: Models,
     *,
@@ -228,6 +239,7 @@ def run_agent_loop(
     initial_usage: Usage | None = None,
     policy=None,
     judge=None,
+    compact=None,
 ) -> tuple[list[Message], Usage]:
     """Run the loop to completion. Returns the full transcript and total usage.
 
@@ -246,6 +258,14 @@ def run_agent_loop(
     failure) means "treat as a genuine completion, don't retry". When ``judge``
     is ``None`` the unexpected-stop path is disabled (keeps the core loop
     transport-agnostic; ``Agent`` wires the real classifier).
+
+    ``compact`` is an optional callable ``(transcript: list[Message]) ->
+    list[Message]``. When the provider rejects a request as exceeding the
+    context window mid-run, the loop shrinks the transcript via ``compact``
+    and retries the same turn — the last-resort recovery for a single run
+    that overflows before the between-turn check ever sees it. When ``None``
+    (print mode), an overflow ends the run as ``AgentEnd(error_kind=
+    "context_overflow")`` so the caller can react instead of dying.
     """
 
     if initial_messages is not None:
@@ -269,6 +289,10 @@ def run_agent_loop(
 
     sink.emit(AgentStart(model=models.default_model, turn_limit=turn_limit))
     turn = 0
+    # One in-run overflow recovery per run: after ``compact`` shrinks the
+    # transcript and the retry STILL overflows, something else is wrong —
+    # ending the run is the honest outcome (no retry storms).
+    overflow_retry_used = False
     finish_reason = "stop"
     # Per-run budget of truncated-response continuations (independent of
     # turn_limit): see the overflow-recovery branch below.
@@ -290,20 +314,80 @@ def run_agent_loop(
         calls: list[ToolCall] = []
         turn_usage: Usage | None = None
         sink.emit(MessageStart())
-        for chunk in models.stream(transcript, tools=tool_defs):
-            if chunk.reasoning:
-                sink.emit(MessageReasoning(chunk.reasoning))
-                thinking += chunk.reasoning
-            if chunk.text:
-                sink.emit(MessageDelta(chunk.text))
-                assistant_text += chunk.text
-            calls.extend(chunk.tool_calls)
-            if chunk.finish_reason:
-                finish_reason = chunk.finish_reason
-            if chunk.usage:
-                # Cumulative per request: the last usage chunk is authoritative.
-                # Overwrite (not add) so repeated per-chunk usage isn't over-counted.
-                turn_usage = chunk.usage
+        try:
+            for chunk in models.stream(transcript, tools=tool_defs):
+                if chunk.reasoning:
+                    sink.emit(MessageReasoning(chunk.reasoning))
+                    thinking += chunk.reasoning
+                if chunk.text:
+                    sink.emit(MessageDelta(chunk.text))
+                    assistant_text += chunk.text
+                calls.extend(chunk.tool_calls)
+                if chunk.finish_reason:
+                    finish_reason = chunk.finish_reason
+                if chunk.usage:
+                    # Cumulative per request: the last usage chunk is authoritative.
+                    # Overwrite (not add) so repeated per-chunk usage isn't over-counted.
+                    turn_usage = chunk.usage
+        except Exception as exc:
+            if not (_looks_overflow(exc) and not overflow_retry_used and compact is not None):
+                raise
+            # Context window overflowed mid-run. Compact the transcript
+            # (bounded, one retry per run) and redo THIS turn from the shrunk
+            # state. The failed attempt streamed nothing committed (an overflow
+            # error arrives before/instead of content), so the partial
+            # assistant_text/thinking/calls/turn_usage are discarded.
+            overflow_retry_used = True
+            logger.warning(
+                "loop turn %d: provider context overflow; compacting and retrying (%s)",
+                turn, exc,
+            )
+            shrunk = compact(list(transcript))
+            if shrunk is None or len(shrunk) >= len(transcript):
+                # Compaction unavailable or made no progress: end the run as an
+                # error so the consumer (TUI) can surface it.
+                sink.emit(
+                    AgentEnd(
+                        finish_reason="error",
+                        turns=turn,
+                        total_usage=total_usage,
+                        error=str(exc),
+                        error_kind="context_overflow",
+                    )
+                )
+                return transcript, total_usage
+            transcript = shrunk
+            assistant_text = ""
+            thinking = ""
+            calls = []
+            turn_usage = None
+            sink.emit(MessageStart())
+            try:
+                for chunk in models.stream(transcript, tools=tool_defs):
+                    if chunk.reasoning:
+                        sink.emit(MessageReasoning(chunk.reasoning))
+                        thinking += chunk.reasoning
+                    if chunk.text:
+                        sink.emit(MessageDelta(chunk.text))
+                        assistant_text += chunk.text
+                    calls.extend(chunk.tool_calls)
+                    if chunk.finish_reason:
+                        finish_reason = chunk.finish_reason
+                    if chunk.usage:
+                        turn_usage = chunk.usage
+            except Exception as exc2:
+                if not _looks_overflow(exc2):
+                    raise
+                sink.emit(
+                    AgentEnd(
+                        finish_reason="error",
+                        turns=turn,
+                        total_usage=total_usage,
+                        error=str(exc2),
+                        error_kind="context_overflow",
+                    )
+                )
+                return transcript, total_usage
         sink.emit(MessageEnd())
 
         if turn_usage:
@@ -312,7 +396,7 @@ def run_agent_loop(
             if turn_usage.cached_tokens is not None:
                 total_usage.cached_tokens = (total_usage.cached_tokens or 0) + turn_usage.cached_tokens
             total_usage.seen = True
-            sink.emit(UsageReport(total_usage))
+            sink.emit(UsageReport(total_usage, request_prompt_tokens=turn_usage.prompt_tokens))
 
         # Persist thinking alongside text/tool-calls; the provider ignores Thinking
         # blocks (stored so session history still shows the chain-of-thought).

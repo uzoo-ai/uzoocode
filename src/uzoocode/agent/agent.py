@@ -15,6 +15,7 @@ from uzoocode.ai.models import Models
 from uzoocode.ai.types import Message, Usage
 from uzoocode.agent import loop as _loop
 from uzoocode.agent.events import Sink, AgentEnd
+from uzoocode.agent.loop import _looks_overflow
 from uzoocode.agent.judge import is_unexpected_stop
 from uzoocode.tools.base import ToolRegistry
 
@@ -66,6 +67,7 @@ class Agent:
         *,
         initial_messages: list[Message] | None = None,
         initial_usage: Usage | None = None,
+        compact=None,
     ) -> tuple[list[Message], Usage]:
         """Run to completion on the calling thread; returns (transcript, usage)."""
         return _loop.run_agent_loop(
@@ -80,6 +82,7 @@ class Agent:
             initial_usage=initial_usage,
             policy=self.policy,
             judge=self._judge,
+            compact=compact,
         )
 
     def run_in_background(
@@ -90,22 +93,24 @@ class Agent:
         *,
         initial_messages: list[Message] | None = None,
         initial_usage: Usage | None = None,
+        compact=None,
     ) -> threading.Thread:
         """Drive the loop on a daemon thread; ``on_done`` runs on that thread at exit."""
         thread = threading.Thread(
             target=self._bg_target,
-            args=(user_input, sink, on_done, initial_messages, initial_usage),
+            args=(user_input, sink, on_done, initial_messages, initial_usage, compact),
             daemon=True,
         )
         thread.start()
         return thread
 
-    def _bg_target(self, user_input, sink, on_done, initial_messages, initial_usage) -> None:
+    def _bg_target(self, user_input, sink, on_done, initial_messages, initial_usage, compact=None) -> None:
         try:
             result = self.run(
                 user_input, sink,
                 initial_messages=initial_messages,
                 initial_usage=initial_usage,
+                compact=compact,
             )
             on_done(result)
         except Exception as exc:
@@ -133,6 +138,9 @@ class Agent:
                     turns=0,
                     total_usage=Usage(),
                     error=display_error,
+                    # Machine-readable kind so the UI can distinguish a context
+                    # overflow (recoverable by compacting) from other failures.
+                    error_kind="context_overflow" if _looks_overflow(exc) else "",
                 )
             )
             on_done(([], Usage()))

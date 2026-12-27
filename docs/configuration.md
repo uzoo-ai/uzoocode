@@ -47,6 +47,13 @@ compact:
 Compaction can also be triggered manually in the TUI with `/compact`
 (see [tui.md](tui.md)).
 
+Mid-run overflow recovery works the same way: if the provider rejects a
+request mid-run as exceeding the context window, the transcript is compacted
+and retried in the same turn, bounded to one in-run retry (plus one
+last-resort TUI retry per prompt). The context indicator also shows the
+endpoint-exact prompt-token count while a run is streaming — see
+[tui.md](tui.md).
+
 ## `search` — web search
 
 ```yaml

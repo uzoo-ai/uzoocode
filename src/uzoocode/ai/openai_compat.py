@@ -48,7 +48,44 @@ class _Retryable429(Exception):
             if retry_after is not None
             else "no Retry-After (backing off)"
         )
+
         super().__init__(f"HTTP 429 rate limited: {detail} {body[:500]}".strip())
+
+
+# Marker exception for a request that exceeds the model's context window.
+# The loop catches it around ``models.stream`` and ends the run with
+# ``AgentEnd(error_kind="context_overflow")`` so consumers (the TUI) can
+# react by compacting and retrying instead of surfacing a dead run.
+class ContextOverflowError(Exception):
+    pass
+
+def is_context_overflow(body: str) -> bool:
+    """True when a server error body means "the request exceeds the context
+    window" rather than a generic client error.
+
+    Matches the wording of the major OpenAI-compatible stacks (vLLM,
+    llama.cpp server, Ollama, OpenAI, Anthropic-compatible gateways).
+    Case-insensitive substring match; the HTTP status is deliberately NOT
+    part of the check — some gateways answer 413/422/500 instead of 400.
+    Exported so the agent loop can classify arbitrary transport errors
+    duck-typed from any provider without importing this adapter.
+    """
+    if not body:
+        return False
+    low = body.lower()
+    markers = (
+        "maximum context length",
+        "context length exceeded",
+        "context_length_exceeded",
+        "context window",
+        "context size exceeded",
+        "prompt is too long",
+        "input is too long",
+        "exceeds the maximum context",
+        "reduce the length of the messages",
+        "too many tokens",
+    )
+    return any(m in low for m in markers)
 
 
 class ProviderHTTPError(Exception):
@@ -253,6 +290,8 @@ class OpenAICompatProvider:
                                 exc.response.headers.get("Retry-After")
                             )
                             raise _Retryable429(body=body, retry_after=retry_after) from exc
+                        if is_context_overflow(body):
+                            raise ContextOverflowError(body) from exc
                         raise ProviderHTTPError(
                             exc.response.status_code, body
                         ) from exc

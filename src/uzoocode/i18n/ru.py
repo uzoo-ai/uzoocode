@@ -18,6 +18,7 @@ STR: dict[str, str] = {
     "event.compact_fail": "── сжатие не удалось: {error} ──",
     "event.compact_done": "── контекст сжат, удержано {kept} сообщений ──",
     "compact.nothing": "нечего сжимать",
+    "event.compact_overflow": "── переполнение контекста: сжимаю сейчас, затем повторю… ──",
     "event.error_end": "── завершение с ошибкой ──",
     "event.reason.turn_limit": "достигнут лимит оборотов ({turns})",
     "event.reason.truncated": "ответ оборван лимитом вывода до выполнения инструмента",

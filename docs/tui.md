@@ -75,3 +75,16 @@ structured checkpoint and keeps a recent verbatim tail before starting the
 next run. Settings live under the `compact` key — see
 [configuration.md](configuration.md). `/compact` triggers the same
 procedure manually.
+
+Overflow mid-run is also recovered automatically: if the provider rejects a
+request as exceeding the context window during a run, the transcript is
+compacted and the request retried in the same turn (bounded: one in-run
+retry). If recovery fails, the TUI offers a last-resort compact + rerun —
+also bounded to ONE retry per prompt. Recovered transcripts are persisted
+via soft compaction when the run ends, so full history stays in the session
+store.
+
+The context indicator (`context N tok. · X% / Wk (auto)`) shows the exact
+prompt-token count reported by the endpoint for the current run while it is
+streaming — not a chars//4 estimate — and refreshes on every model response.
+After the run ends it reverts to the transcript-based estimate.

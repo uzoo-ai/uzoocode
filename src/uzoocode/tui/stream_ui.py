@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import os
 import queue
 import sys
@@ -42,6 +43,7 @@ from uzoocode.agent.events import (
     JudgeResult,
     MessageCommitted,
     MessageDelta,
+    MessageEnd,
     MessageReasoning,
     QueueSink,
     ToolExecutionEnd,
@@ -51,6 +53,9 @@ from uzoocode.agent.events import (
 )
 from uzoocode.ai.types import Message, TextContent, Thinking, ToolCall, Usage
 from uzoocode.i18n import T
+from uzoocode.db import serialize_message
+
+logger = logging.getLogger(__name__)
 
 _FRAME_S = 1 / 60
 _MAX_TOOL_ARGS = 200
@@ -210,6 +215,24 @@ class StreamUI:
         # reassigns _base_messages only after each run / load / compaction.
         self._ctx_label: str = self._t.t("ctx.init")
         self._ctx_sig: tuple | None = None
+        # Exact prompt size of the in-flight request as reported by the
+        # endpoint (UsageReport.request_prompt_tokens). During a run this wins
+        # over the chars//4 transcript scan; it is reset whenever the base
+        # transcript is replaced (new run / resume / compaction), so the scan
+        # takes over again between runs.
+        self._live_prompt_tokens: int | None = None
+        # Last-resort overflow retry state: ``_current_prompt`` is the prompt
+        # of the run in flight (retried after the compact worker shrinks the
+        # transcript); ``_overflow_retried`` bounds the retry to ONE per prompt.
+        self._current_prompt = ""
+        self._overflow_retried = False
+        # Mid-run compacted transcript stashed by the loop's overflow callback
+        # (agent thread). Applied — memory + store — at AgentEnd on the UI
+        # thread, when every committed message of the run has been appended.
+        self._pending_compact: list[Message] | None = None
+        # Summarization usage from a successful mid-run compact (AgentEnd's
+        # total_usage never sees it — it is added to _cum_usage at apply time).
+        self._pending_compact_usage = Usage()
         self._prompt = ""
         # Text-edit caret (insertion index into `_prompt`) for Left/Right/Home/
         # End navigation like a normal terminal. `_cursor_visible` tracks the
@@ -1049,23 +1072,29 @@ class StreamUI:
     def _context_label(self) -> str:
         """Always-visible ``context <tokens> · <pct>% / <window>k`` footer line.
 
-        Recomputed only when ``_base_messages`` is replaced (after a run, on
-        load/compaction) — the loop copies the transcript, so the identity stays
-        stable during a run and the full-token scan is cached, not per-frame."""
-        sig = (id(self._base_messages), bool(self._compact_auto))
-        if sig == self._ctx_sig and self._ctx_label:
-            return self._ctx_label
-        self._ctx_sig = sig
+        Between runs it is cached by ``_base_messages`` identity (the loop
+        copies the transcript and reassigns only after a run/load/compaction).
+        During a run each :class:`UsageReport` carries the endpoint-exact
+        prompt size of the last request, which replaces the cached chars//4
+        estimate so the indicator tracks real context growth live."""
         if self._context_window <= 0:
-            self._ctx_label = self._t.t("ctx.na")
+            return self._t.t("ctx.na")
+        if self._live_prompt_tokens is not None:
+            # Endpoint-exact count wins during a run (the chars//4 scan misses
+            # in-flight growth and differs from the real prompt size).
+            tok = self._live_prompt_tokens
         else:
+            sig = (id(self._base_messages), bool(self._compact_auto))
+            if sig == self._ctx_sig and self._ctx_label:
+                return self._ctx_label
+            self._ctx_sig = sig
             tok = self._context_tokens()
-            pct = tok / self._context_window * 100
-            label = self._t.t("ctx.line", tok=tok, pct=pct, window=self._context_window // 1000)
-            if self._compact_auto:
-                label += self._t.t("ctx.auto_suffix")
-            self._ctx_label = label
-            self._dirty = True
+        pct = tok / self._context_window * 100
+        label = self._t.t("ctx.line", tok=tok, pct=pct, window=self._context_window // 1000)
+        if self._compact_auto:
+            label += self._t.t("ctx.auto_suffix")
+        self._ctx_label = label
+        self._dirty = True
         return self._ctx_label
 
     def _spinner_glyph(self) -> str:
@@ -1120,9 +1149,13 @@ class StreamUI:
         )
         if self._spinner_active and not waiting:
             # The wait ended (streaming resumed / run finished): drop the
-            # still-label once and restore the usage status line.
+            # still-label once. Do NOT call _set_status here — the
+            # event-driven _set_status calls run on the agent event queue
+            # and can land AFTER this cleanup, clobbering the spinner
+            # (seen as a frozen "waiting for <tool>…" after a tool
+            # finished while the next model request was already
+            # streaming). Releasing the flag is enough.
             self._spinner_active = False
-            self._set_status(model=self._model)
             return
         if not waiting:
             return
@@ -1137,12 +1170,18 @@ class StreamUI:
         self._dirty = True
 
     def _context_tokens(self) -> int:
+        """Character-based estimate; overridden by the endpoint-exact count
+        (``_live_prompt_tokens``) while a run is in flight."""
         return sum(estimate_tokens(m) for m in (self._base_messages or []))
 
     # ------------------------------------------------------------- events --
 
     def _on_event(self, event) -> None:
         if isinstance(event, AgentStart):
+            # Fresh run: drop the previous run's endpoint-exact count so the
+            # indicator falls back to the transcript scan until the first
+            # UsageReport of this run.
+            self._live_prompt_tokens = None
             self._set_status(model=event.model or "(default)")
             self._model = event.model or ""
             self._append_line(self._t.t("event.model", model=event.model or "(default)"), "bold cyan")
@@ -1172,6 +1211,8 @@ class StreamUI:
             self._append_tool_body(event.result, event.metadata, "red" if event.is_error else "dim")
         elif isinstance(event, UsageReport):
             self._set_status()
+            if event.request_prompt_tokens is not None:
+                self._live_prompt_tokens = event.request_prompt_tokens
             # Persist cumulative usage so a mid-run quit doesn't lose accounting.
             if self._store is not None and self._session_id is not None:
                 self._store.update_usage(self._session_id, event.usage)
@@ -1210,10 +1251,25 @@ class StreamUI:
                 self._run_prompt(event.run_prompt)
         elif isinstance(event, AgentEnd):
             self._commit_live()
+            self._apply_pending_compact()
             if event.finish_reason == "error":
                 self._append_line(self._t.t("event.error_end"), "red")
                 if event.error:
                     self._append_line(event.error, "red")
+                # Last-resort overflow recovery: the loop's in-run compact+retry
+                # already failed (or was unavailable). Compact once here and
+                # re-run the same prompt — bounded to ONE retry per prompt via
+                # ``_overflow_retried`` (no retry storms on repeated overflow).
+                if (
+                    event.error_kind == "context_overflow"
+                    and not self._overflow_retried
+                    and self._agent is not None
+                ):
+                    self._overflow_retried = True
+                    self._append_line(self._t.t("event.compact_overflow"), "yellow")
+                    self._pending_prompt = self._current_prompt
+                    threading.Thread(target=self._compact_worker, daemon=True).start()
+                    return
             elif event.finish_reason in ("turn_limit", "truncated", "unfinished"):
                 reason = {
                     "turn_limit": self._t.t("event.reason.turn_limit", turns=event.turns),
@@ -1245,6 +1301,7 @@ class StreamUI:
             if self._store is not None and self._session_id is not None:
                 self._store.update_finish_reason(self._session_id, event.finish_reason)
             self._busy = False
+            self._live_prompt_tokens = None
             self._dirty = True
 
     # --------------------------------------------------------- history ui ---
@@ -1997,15 +2054,19 @@ class StreamUI:
             self._pending_prompt = prompt
             threading.Thread(target=self._compact_worker, daemon=True).start()
             return
+        # A fresh user submit re-arms the ONE last-resort overflow retry;
+        # the post-compaction resume path (CompactionEnd -> _run_prompt) must
+        # NOT re-arm it, or a persistently-overflowing prompt loops forever.
+        self._overflow_retried = False
         self._run_prompt(prompt)
 
     def _run_prompt(self, prompt: str) -> None:
         """Start a run for ``prompt`` (assumes not busy) — shared by ``submit``
         and by the post-compaction resume path."""
         self._busy = True
-        self._thinking = ""
-        self._answer = ""
-        self._pending_t = ""
+        self._current_prompt = prompt
+        self._pending_prompt = ""
+        self._live_prompt_tokens = None
         self._pending_a = ""
         self._append_line(f"> {prompt}", "bold blue")
         self._dirty = True
@@ -2015,9 +2076,96 @@ class StreamUI:
             self._on_run_done,
             initial_messages=self._base_messages,
             initial_usage=self._cum_usage,
+            compact=self._compact_for_loop,
         )
 
+    def _compact_for_loop(self, messages: list[Message]) -> list[Message]:
+        """Mid-run overflow recovery callback (called on the agent thread).
+
+        Summarizes the old prefix of the loop's transcript exactly like
+        :meth:`_compact_worker`. Returns the loop's input object unchanged when
+        there is nothing to compact, which the loop treats as unrecoverable and
+        ends the run with ``error_kind="context_overflow"``.
+
+        Persistence is deliberately NOT done here: this callback runs on the
+        agent thread while ``MessageCommitted`` DB appends run on the UI
+        thread (event consumer) — persisting from here races those appends and
+        hides the wrong tail. The store is reconciled instead at ``AgentEnd``,
+        when every committed message of the run has been appended.
+        """
+        try:
+            new_base, usage = compact_transcript(
+                self._agent.models,
+                messages,
+                keep_recent_tokens=self._compact_keep_recent,
+            )
+        except Exception:
+            logger.exception("mid-run compaction failed")
+            return messages
+        if new_base is messages:
+            return messages
+        self._pending_compact = new_base
+        self._pending_compact_usage = usage
+        return new_base
+
+    def _apply_pending_compact(self) -> None:
+        # Apply the mid-run compacted transcript stashed by the loop's
+        # overflow callback. AgentEnd is the first event guaranteed to arrive
+        # AFTER every committed message of the run was appended (agent thread
+        # emits MessageCommitted then AgentEnd; QueueSink is FIFO; this handler
+        # runs on the UI thread) — the only safe point to reconcile the store.
+        new_base = self._pending_compact
+        if new_base is None:
+            return
+        self._pending_compact = None
+        usage = self._pending_compact_usage
+        self._pending_compact_usage = Usage()
+        self._base_messages = new_base
+        self._live_prompt_tokens = None
+        # Summarization usage never reaches AgentEnd's total_usage — add it
+        # here so the cumulative (in-memory and, via _on_run_done, the store)
+        # stays correct.
+        self._cum_usage.prompt_tokens += usage.prompt_tokens
+        self._cum_usage.completion_tokens += usage.completion_tokens
+        if usage.cached_tokens is not None:
+            cached = self._cum_usage.cached_tokens or 0
+            self._cum_usage.cached_tokens = cached + usage.cached_tokens
+        if self._store is not None and self._session_id is not None:
+            rows = self._store.load_active(self._session_id)
+            tail_first = new_base[2] if len(new_base) > 2 else None
+            idx = next(
+                (
+                    i
+                    for i, m in enumerate(rows)
+                    if serialize_message(m) == serialize_message(tail_first)
+                ),
+                None,
+            )
+            if idx is not None:
+                # The DB already holds every committed message, including those
+                # appended AFTER the compact (the retry's assistant answer).
+                # soft_compact keeps the LAST `keep_active` rows as the verbatim
+                # tail, so keep the tail messages from `idx` on:
+                #   keep_active = len(rows) - idx
+                # (rows[0] is the system prompt; soft_compact never hides it and
+                # inserts the summary at seq=1, yielding [system, summary, tail]).
+                self._store.soft_compact(
+                    self._session_id, keep_active=len(rows) - idx, summary=new_base[1]
+                )
+                self._store.update_usage(self._session_id, self._cum_usage)
+            else:
+                # Tail message not found among active rows — cannot reconcile the
+                # store safely; keep memory-only and log so the discrepancy is
+                # visible instead of hiding the wrong tail.
+                logger.warning(
+                    "mid-run compact: tail message not found in active rows; "
+                    "store not reconciled"
+                )
+
     def _needs_compact(self) -> bool:
+        # The live endpoint-exact count is only meaningful for the CURRENT run;
+        # it is cleared when a run ends, so this check always uses the
+        # transcript scan of the settled state.
         return (
             self._context_window > 0
             and self._context_tokens() > self._context_window - self._compact_reserve
@@ -2047,6 +2195,7 @@ class StreamUI:
             self._sink.emit(CompactionEnd(kept=0, error=NOTHING_TO_COMPACT, run_prompt=run_prompt))
             return
         self._base_messages = new_base
+        self._live_prompt_tokens = None
         self._cum_usage.prompt_tokens += usage.prompt_tokens
         self._cum_usage.completion_tokens += usage.completion_tokens
         if self._store is not None and self._session_id is not None:
@@ -2057,6 +2206,10 @@ class StreamUI:
                 self._session_id, keep_active=len(new_base) - 2, summary=new_base[1]
             )
             self._store.update_usage(self._session_id, self._cum_usage)
+        # The compaction succeeded (transcript shrank): re-arm the ONE
+        # last-resort overflow retry for the resumed run — the resumed prompt
+        # has not had its retry yet.
+        self._overflow_retried = False
         self._sink.emit(CompactionEnd(kept=len(new_base) - 2, run_prompt=run_prompt))
 
     def _open_picker(self) -> None:
@@ -2286,6 +2439,7 @@ class StreamUI:
         self._session_id = session.id
         self._base_messages = self._store.load_active(session.id)
         self._cum_usage = session.usage
+        self._live_prompt_tokens = None
         self._clear_transcript()
         self._append_history()
         self._title_done = True
@@ -2309,6 +2463,9 @@ class StreamUI:
             self._store.update_usage(self._session_id, usage)
         self._base_messages = transcript
         self._cum_usage = usage
+        # The run's endpoint-exact count is stale once the final transcript is
+        # known; the next run resets it at AgentStart.
+        self._live_prompt_tokens = None
         self._set_status()
         # Auto-title a fresh session (one short topic name via the model).
         if (
@@ -2358,6 +2515,7 @@ class StreamUI:
                 self._session_id = resumed.id
                 self._base_messages = self._store.load_active(self._session_id)
                 self._cum_usage = resumed.usage
+                self._live_prompt_tokens = None
                 self._title_done = True
                 self._append_history()
                 # First frame draws the resumed history in place (bottom

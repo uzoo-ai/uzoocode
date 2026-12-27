@@ -6,6 +6,7 @@ STR: dict[str, str] = {
     "ctx.na": "context: n/a",
     "ctx.line": "context {tok:,} tok. · {pct:.1f}% / {window}k",
     "ctx.auto_suffix": " (auto)",
+    "event.compact_overflow": "── context overflow: compacting now, then retrying… ──",
     "wait.tool": "waiting for {tool}…",
     "wait.model": "waiting for model response…",
     "event.model": "── model: {model} ──",

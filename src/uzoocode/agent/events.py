@@ -69,6 +69,11 @@ class ToolExecutionEnd:
 @dataclass
 class UsageReport:
     usage: Usage = field(default_factory=Usage)
+    # Exact prompt size of THIS request as reported by the endpoint
+    # (``prompt_tokens`` of the last usage chunk), or None when the endpoint
+    # didn't report it. The context indicator prefers it over the transcript
+    # scan so live stats include in-flight growth (thinking, tool results).
+    request_prompt_tokens: int | None = None
 
 
 @dataclass
@@ -94,6 +99,10 @@ class AgentEnd:
     turns: int = 0
     total_usage: Usage = field(default_factory=Usage)
     error: str = ""  # human-readable message when finish_reason == "error"
+    # Machine-readable error kind for finish_reason="error" ("" when none).
+    # "context_overflow" means the provider rejected the request as exceeding
+    # the context window — consumers compact the transcript and retry.
+    error_kind: str = ""
 
 
 @dataclass
@@ -123,6 +132,12 @@ class CompactionEnd:
     kept: int = 0
     error: str = ""
     run_prompt: str | None = None
+    # Exact prompt size of the request that failed with the context-overflow
+    # error (None when not an overflow error). When set and above the compaction
+    # limit, the consumer re-runs the queued prompt through compaction — the
+    # last-resort recovery when a single turn overflows the window before the
+    # between-turn check ever sees it.
+    overflow_prompt_tokens: int | None = None
 
 
 AgentEvent = (
